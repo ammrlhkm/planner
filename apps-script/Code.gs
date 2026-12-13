@@ -59,6 +59,8 @@ const ACTIONS = {
   deleteTripEntry: deleteTripEntry,
   addTransfer: addTransfer,
   deleteTransfer: deleteTransfer,
+  getNetWorthDetail: getNetWorthDetail,
+  setMonthEnd: setMonthEnd,
   saveShortcut: saveShortcut,
   deleteShortcut: deleteShortcut,
   setTheme: setTheme,

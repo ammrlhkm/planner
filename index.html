@@ -215,6 +215,31 @@ select{background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),
 .acct .sub{padding-left:2px;font-size:13.5px} .acct .sub .kv{padding:4px 0}
 .acct .nw{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
 .acct .nw b{font-size:20px;font-weight:780;letter-spacing:-.02em}
+/* net worth screen – chart hue validated (dataviz validator) on both surfaces */
+:root{--chart:#0d9488}
+:root[data-theme="dark"]{--chart:#12ad9c}
+@media (prefers-color-scheme: dark){:root[data-theme="auto"]{--chart:#12ad9c}}
+.hero{font-size:44px;font-weight:780;letter-spacing:-.03em;line-height:1.05}
+.delta{font-size:13px;font-weight:650;margin-top:4px}
+.chartbox{position:relative;margin:14px -4px 0;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.chartbox svg{width:100%;height:190px;overflow:visible}
+.chartbox .tick{font-size:11px;fill:var(--muted);font-variant-numeric:tabular-nums}
+.ctip{position:absolute;top:0;pointer-events:none;background:var(--toast);color:#fff;border-radius:10px;padding:6px 9px;font-size:12px;line-height:1.35;white-space:nowrap;
+  transform:translateX(-50%);box-shadow:0 6px 16px rgba(0,0,0,.2)} .ctip b{font-size:13px}
+.ctip.hidden{display:none}
+.mrow{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:9px 0;font-size:14px} .mrow + .mrow{border-top:1px solid var(--line)}
+.mrow .v{font-weight:650;font-variant-numeric:tabular-nums} .mrow .c{font-size:12.5px;font-variant-numeric:tabular-nums;min-width:86px;text-align:right}
+.neg{color:var(--bad)}
+.edit-grp{margin-top:16px} .edit-grp:first-of-type{margin-top:4px}
+.edit-grp .gh{display:flex;justify-content:space-between;font-size:12px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin-bottom:6px}
+.erow{display:flex;align-items:center;gap:10px;padding:4px 0}
+.erow label{flex:1;font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.erow .in{display:flex;align-items:center;gap:6px;width:150px;background:var(--field);border-radius:11px;padding:0 10px;border:1.5px solid transparent}
+.erow .in:focus-within{border-color:var(--accent);background:var(--card)}
+.erow .in span{font-size:13px;color:var(--faint);flex:none}
+.erow input{background:none;border:0;padding:9px 0;min-height:40px;text-align:right;font-variant-numeric:tabular-nums;font-size:15px}
+.erow input:focus{background:none}
+.erow input:disabled{color:var(--muted)}
 .pos{color:var(--good)} .pend{color:var(--amber);font-weight:650}
 .kv{display:flex;justify-content:space-between;gap:10px;font-size:14px;padding:5px 0}
 .kv span:first-child{color:var(--muted)}
@@ -362,6 +387,9 @@ body[data-view="add"] #toast{bottom:calc(var(--nav-h) + 80px + env(safe-area-ins
     <div id="monthBody"></div>
   </section>
 
+  <!-- ===================== NET WORTH ===================== -->
+  <section id="view-worth"><div id="worthBody"></div></section>
+
   <!-- ===================== TRIPS ===================== -->
   <section id="view-trips"><div id="tripsBody"></div></section>
 </main>
@@ -370,6 +398,7 @@ body[data-view="add"] #toast{bottom:calc(var(--nav-h) + 80px + env(safe-area-ins
   <button data-view="add" class="on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/></svg>Add</button>
   <button data-view="month"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>Month</button>
   <button data-view="trips"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg>Trips</button>
+  <button data-view="worth"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m3 17 6-6 4 4 8-8"/><path d="M15 7h6v6"/></svg>Net worth</button>
 </div></nav>
 
 <div id="sheet"><div class="bd" id="sheetBd"></div><div class="panel" id="sheetPanel"></div></div>
@@ -1362,9 +1391,173 @@ $('sheetPanel').addEventListener('input', e => {
 });
 
 /* ======================================================================
+   NET WORTH – month-end figures for every account + month-by-month history
+   ====================================================================== */
+const RM = n => 'RM' + Math.round(n || 0).toLocaleString('en-MY');
+const RM2 = n => 'RM' + Number(n || 0).toLocaleString('en-MY', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const W = {d: store.get('worth', null), loading: false, err: '', range: '1y', edit: false, mi: null, draft: {}, showAll: false, saving: false};
+
+async function loadWorth() {
+  if (W.loading || !CONF) return;
+  W.loading = true; W.err = ''; if (!W.d) renderWorth();
+  try { W.d = await run('getNetWorthDetail'); store.set('worth', W.d); }
+  catch (e) { W.err = e instanceof NetError ? 'offline' : errMsg(e); }
+  finally { W.loading = false; if (S.view === 'worth') renderWorth(); }
+}
+
+function renderWorth() {
+  const box = $('worthBody'), d = W.d;
+  if (!d) { box.innerHTML = `<div class="card empty">${W.err ? (W.err === 'offline' ? 'You are offline – open this again when connected.' : esc(W.err).replace('Unknown action: getNetWorthDetail', 'Update the Apps Script (Code.gs and netWorth.gs) to use this screen.')) : 'Loading…'}</div>`; return; }
+  if (W.mi == null) W.mi = d.current >= 0 ? d.current : 0;
+  const hist = d.history || [], last = hist[hist.length - 1], prev = hist[hist.length - 2];
+  const rate = (d.totals.rate || [])[d.current] || (d.totals.rate || []).filter(Boolean).pop() || 0;
+  let h = '';
+  if (last) {
+    const ch = prev ? last.rm - prev.rm : 0, so = last.key === today().slice(0, 7);
+    h += `<div class="card"><div class="sec">Net worth <span class="tiny">${esc(last.label)}${so ? ' · so far' : ''}</span></div>
+      <div class="hero">${RM(last.rm)}</div>
+      <div class="row" style="align-items:center;margin-top:2px"><div class="muted small">${rate ? '≈ ' + fmt0(last.rm / rate) : ''}</div>
+        ${prev ? `<div class="delta ${ch < 0 ? 'neg' : 'pos'}">${ch < 0 ? '−' : '+'}${RM(Math.abs(ch))} vs ${esc(prev.label.slice(0, 3))}</div>` : ''}</div>
+      <div class="row" style="margin-top:14px"><span class="muted small">${W.range === '1y' ? 'Last 12 months' : 'Since ' + esc(hist[0].label)}</span>
+        <div class="seg inline" id="wRange"><button data-r="1y" class="${W.range === '1y' ? 'on' : ''}">1Y</button><button data-r="all" class="${W.range === 'all' ? 'on' : ''}">All</button></div></div>
+      <div class="chartbox" id="wChart"></div></div>`;
+  }
+  // month-end update
+  h += W.edit ? editCard(d) : `<button class="btn" data-w="edit" style="margin-bottom:12px;background:var(--card);box-shadow:var(--shadow)">Update month-end balances</button>`;
+  // month by month (also the chart's table view)
+  if (hist.length) {
+    const rows = hist.map((x, i) => ({x, ch: i ? x.rm - hist[i - 1].rm : null})).reverse();
+    const shown = W.showAll ? rows : rows.slice(0, 12);
+    h += `<div class="card"><div class="sec">Month by month <span class="tiny">RM</span></div>${shown.map(({x, ch}) =>
+      `<div class="mrow"><span>${esc(x.label)}</span><span class="row" style="gap:14px"><span class="v">${RM(x.rm)}</span><span class="c ${ch == null ? 'muted' : ch < 0 ? 'neg' : 'pos'}">${ch == null ? '—' : (ch < 0 ? '−' : '+') + RM(Math.abs(ch))}</span></span></div>`).join('')}
+      ${rows.length > 12 ? `<button class="linkbtn" data-w="all" style="margin-top:6px">${W.showAll ? 'Show fewer' : 'Show all ' + rows.length + ' months'}</button>` : ''}</div>`;
+  }
+  box.innerHTML = h;
+  if (last) drawWorthChart(W.range === '1y' ? hist.slice(-13) : hist);
+}
+
+/** Area + 2px line, end dot, hairline grid, crosshair + tooltip that snaps to the nearest month. */
+function drawWorthChart(pts) {
+  const box = $('wChart'); if (!box || pts.length < 2) { if (box) box.innerHTML = ''; return; }
+  const w = Math.max(240, box.clientWidth || 320), hgt = 190, padL = 4, padR = 46, padT = 12, padB = 22;
+  const vals = pts.map(p => p.rm), lo = Math.min(...vals), hi = Math.max(...vals);
+  const span = hi - lo || hi * 0.1 || 1, step = niceStep(span / 3);
+  const y0 = Math.floor((lo - span * 0.08) / step) * step, y1 = Math.ceil((hi + span * 0.08) / step) * step;
+  const X = i => padL + (w - padL - padR) * i / (pts.length - 1), Y = v => padT + (hgt - padT - padB) * (1 - (v - y0) / (y1 - y0));
+  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(p.rm).toFixed(1)}`).join('');
+  let grid = '';
+  for (let v = y0; v <= y1 + 1e-6; v += step) grid += `<line x1="${padL}" x2="${w - padR + 6}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="1"/><text class="tick" x="${w - padR + 10}" y="${Y(v) + 4}">${v >= 1000 ? Math.round(v / 1000) + 'K' : Math.round(v)}</text>`;
+  const lab = i => { const p = pts[i]; return p.label.slice(0, 3) + ' ' + p.key.slice(2, 4); };
+  const xi = [0, Math.round((pts.length - 1) / 2), pts.length - 1];
+  const xt = xi.map((i, k) => `<text class="tick" x="${X(i)}" y="${hgt - 4}" text-anchor="${k === 0 ? 'start' : k === 2 ? 'end' : 'middle'}">${lab(i)}</text>`).join('');
+  const L = pts.length - 1;
+  box.innerHTML = `<svg viewBox="0 0 ${w} ${hgt}" role="img" aria-label="Net worth by month, ${esc(pts[0].label)} to ${esc(pts[L].label)}">
+    ${grid}${xt}
+    <path d="${line}L${X(L)},${hgt - padB}L${X(0)},${hgt - padB}Z" fill="var(--chart)" opacity=".1"/>
+    <path d="${line}" fill="none" stroke="var(--chart)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="${X(L)}" cy="${Y(pts[L].rm)}" r="4" fill="var(--chart)" stroke="var(--card)" stroke-width="2"/>
+    <g id="wCross" style="display:none"><line id="wCl" y1="${padT}" y2="${hgt - padB}" stroke="var(--muted)" stroke-width="1"/><circle id="wCd" r="4.5" fill="var(--chart)" stroke="var(--card)" stroke-width="2"/></g>
+  </svg><div class="ctip hidden" id="wTip"></div>`;
+  const svg = box.querySelector('svg'), tip = $('wTip'), cross = $('wCross');
+  const show = ev => {
+    const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * (w / r.width);
+    const i = Math.max(0, Math.min(L, Math.round((px - padL) / ((w - padL - padR) / L)))), p = pts[i], ch = i ? p.rm - pts[i - 1].rm : null;
+    cross.style.display = ''; $('wCl').setAttribute('x1', X(i)); $('wCl').setAttribute('x2', X(i)); $('wCd').setAttribute('cx', X(i)); $('wCd').setAttribute('cy', Y(p.rm));
+    tip.innerHTML = `${esc(p.label)}<br><b>${RM(p.rm)}</b>${ch == null ? '' : `<br>${ch < 0 ? '−' : '+'}${RM(Math.abs(ch))} on the month`}`;
+    tip.classList.remove('hidden');
+    const left = X(i) * r.width / w, half = tip.offsetWidth / 2;
+    tip.style.left = Math.max(half, Math.min(r.width - half, left)) + 'px';
+  };
+  const hide = () => { cross.style.display = 'none'; tip.classList.add('hidden'); };
+  svg.addEventListener('pointerdown', show); svg.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' || e.buttons) show(e); });
+  svg.addEventListener('pointerleave', hide); svg.addEventListener('pointerup', e => { if (e.pointerType !== 'mouse') setTimeout(hide, 1600); });
+}
+function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw || 1))), f = raw / p; return (f <= 1 ? 1 : f <= 2 ? 2 : f <= 5 ? 5 : 10) * p; }
+
+const unitPre = u => u === 'EUR' ? '€' : u === 'MYR' || u === 'RM/g' ? 'RM' : '';
+/** The month-end form: one field per account for the chosen month; empty fields show last month's figure. */
+function editCard(d) {
+  const mi = W.mi, m = d.months[mi], dr = W.draft;
+  const val = (g, r) => { const k = g.name + '|' + r.name; return k in dr ? dr[k] : r.vals[mi] == null ? '' : String(r.vals[mi]); };
+  const est = worthPreview(d);
+  let h = `<div class="card"><div class="sec">Month-end balances <button class="linkbtn" data-w="close" style="padding:0">Close</button></div>
+    <div class="row" style="margin:-4px -8px 4px"><button class="icon-btn" data-w="prev" ${mi <= 0 ? 'style="visibility:hidden"' : ''} aria-label="Previous month"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="m15 18-6-6 6-6"/></svg></button>
+      <b style="font-size:16px">${esc(m.label)}${mi === d.current ? ' <span class="muted small" style="font-weight:500">· this month</span>' : ''}</b>
+      <button class="icon-btn" data-w="next" ${mi >= d.months.length - 1 ? 'style="visibility:hidden"' : ''} aria-label="Next month"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="m9 18 6-6-6-6"/></svg></button></div>`;
+  d.groups.forEach(g => {
+    h += `<div class="edit-grp"><div class="gh"><span>${esc(niceGroup(g.name))}</span><span class="num" style="text-transform:none">${est.groups[g.name] != null ? esc(est.groups[g.name]) : ''}</span></div>`;
+    g.rows.forEach(r => {
+      const ph = mi > 0 && r.vals[mi - 1] != null ? String(r.vals[mi - 1]) : '';
+      h += `<div class="erow"><label>${esc(r.name)}</label><div class="in"><span>${unitPre(r.unit)}</span>
+        <input inputmode="decimal" data-wk="${esc(g.name + '|' + r.name)}" value="${esc(val(g, r))}" placeholder="${esc(ph)}" ${r.input[mi] ? '' : 'disabled title="Formula in the sheet"'}>${r.unit === 'g' ? '<span>g</span>' : ''}</div></div>`;
+    });
+    h += '</div>';
+  });
+  h += `<div class="nw" style="display:flex;justify-content:space-between;align-items:baseline;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
+      <span class="muted small">Net worth ${esc(m.label)}</span><span class="num" id="wEst"><b style="font-size:19px">${est.rm != null ? RM(est.rm) : '—'}</b>${est.eur != null ? ` <span class="muted small">· ${fmt0(est.eur)}</span>` : ''}</span></div>
+    <div class="hint">€ accounts are your Cash Flow balance check – changing them changes the Difference there.</div>
+    <div class="grid2" style="margin-top:14px">${mi > 0 ? '<button class="btn" data-w="copy">Fill from last month</button>' : '<span></span>'}<button class="btn primary" data-w="save" ${W.saving ? 'disabled' : ''}>${W.saving ? 'Saving…' : 'Save'}</button></div></div>`;
+  return h;
+}
+/** Live totals while typing, the same way the sheet adds them up. */
+function worthPreview(d) {
+  const mi = W.mi, dr = W.draft, rate = (d.totals.rate || [])[mi] || 0, groups = {};
+  const num = (g, r) => { const k = g.name + '|' + r.name; const v = k in dr ? (dr[k] === '' ? null : parseAmt(dr[k])) : r.vals[mi]; return v == null || isNaN(v) ? null : v; };
+  let rm = 0, any = false;
+  d.groups.forEach(g => {
+    let t = 0, n = 0;
+    if (g.cur) g.rows.forEach(r => { const v = num(g, r); if (v != null) { t += v; n++; } });
+    else { const gr = g.rows.find(r => r.unit === 'g'), pr = g.rows.find(r => r.unit === 'RM/g');
+      const a = gr && num(g, gr), b = pr && num(g, pr); if (a != null && b != null) { t += a * b; n++; }
+      g.rows.filter(r => r.unit === 'MYR').forEach(r => { const v = num(g, r); if (v != null) { t += v; n++; } }); }
+    if (!n) return;
+    any = true;
+    groups[g.name] = g.cur === 'EUR' ? fmt(t) : RM2(t);
+    rm += g.cur === 'EUR' ? t * rate : t;
+  });
+  return {groups, rm: any ? rm : null, eur: any && rate ? rm / rate : null};
+}
+async function saveWorth() {
+  const d = W.d, mi = W.mi, values = [];
+  d.groups.forEach(g => g.rows.forEach(r => {
+    const k = g.name + '|' + r.name; if (!(k in W.draft) || !r.input[mi]) return;
+    const v = W.draft[k].trim() === '' ? null : parseAmt(W.draft[k]);
+    if (v !== r.vals[mi]) values.push({group: g.name, cur: g.cur, name: r.name, value: v});
+  }));
+  if (!values.length) return toast('Nothing changed.');
+  W.saving = true; renderWorth();
+  try { W.d = await run('setMonthEnd', {key: d.months[mi].key, values}); store.set('worth', W.d); W.draft = {};
+    toast(`Saved ${values.length} balance${values.length > 1 ? 's' : ''} for ${esc(d.months[mi].label)} ✓`); refresh(true); }
+  catch (e) { fail(e); }
+  finally { W.saving = false; renderWorth(); }
+}
+$('worthBody').addEventListener('click', e => {
+  const r = e.target.closest('[data-r]'); if (r) { W.range = r.dataset.r; return renderWorth(); }
+  const b = e.target.closest('[data-w]'); if (!b) return;
+  const k = b.dataset.w, d = W.d;
+  if (k === 'edit') { W.edit = true; W.draft = {}; W.mi = d.current >= 0 ? d.current : 0; }
+  if (k === 'close') { W.edit = false; W.draft = {}; }
+  if (k === 'prev' && W.mi > 0) { W.mi--; W.draft = {}; }
+  if (k === 'next' && W.mi < d.months.length - 1) { W.mi++; W.draft = {}; }
+  if (k === 'all') W.showAll = !W.showAll;
+  if (k === 'copy') d.groups.forEach(g => g.rows.forEach(rw => { const key = g.name + '|' + rw.name;
+    if (rw.input[W.mi] && rw.vals[W.mi] == null && !(key in W.draft) && rw.vals[W.mi - 1] != null) W.draft[key] = String(rw.vals[W.mi - 1]); }));
+  if (k === 'save') return saveWorth();
+  renderWorth();
+});
+$('worthBody').addEventListener('input', e => {
+  const k = e.target.dataset.wk; if (!k) return;
+  W.draft[k] = e.target.value;
+  const est = worthPreview(W.d), el = $('wEst');
+  if (el) el.innerHTML = `<b style="font-size:19px">${est.rm != null ? RM(est.rm) : '—'}</b>${est.eur != null ? ` <span class="muted small">· ${fmt0(est.eur)}</span>` : ''}`;
+  document.querySelectorAll('#worthBody .edit-grp').forEach((gEl, i) => { const g = W.d.groups[i]; const t = gEl.querySelector('.gh .num'); if (t && g) t.textContent = est.groups[g.name] || ''; });
+});
+window.addEventListener('resize', () => { if (S.view === 'worth' && W.d) renderWorth(); });
+
+/* ======================================================================
    navigation & events
    ====================================================================== */
-const TITLES = {add: 'Add expense', month: 'Month', trips: 'Trips'};
+const TITLES = {add: 'Add expense', month: 'Month', trips: 'Trips', worth: 'Net worth'};
 function setHeader() {
   const inTrip = S.view === 'trips' && S.trip;
   document.body.dataset.view = S.view;
@@ -1377,11 +1570,13 @@ function renderAll() {
   renderAdd();
   if (S.view === 'month') renderMonth();
   if (S.view === 'trips') renderTrips();
+  if (S.view === 'worth') renderWorth();
   setHeader();
 }
 function go(view, trip) {
   if (view !== 'add') refreshIfDue();
   if (view !== 'month') { S.nwMore = false; S.nwOpen = {}; }
+  if (view === 'worth') loadWorth();
   S.view = view; S.open = S.confirm = null;
   if (view === 'trips') S.trip = trip || null;
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
@@ -1443,7 +1638,7 @@ document.addEventListener('touchend', armExit, {capture: true, passive: true});
 
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => navigate(b.dataset.view));
 $('backBtn').onclick = () => H().d > 0 ? history.back() : navigate('trips');
-$('refresh').onclick = () => refresh();
+$('refresh').onclick = () => { refresh(); if (S.view === 'worth') loadWorth(); };
 window.addEventListener('scroll', () => $('hdr').classList.toggle('scrolled', scrollY > 4), {passive: true});
 
 // add form

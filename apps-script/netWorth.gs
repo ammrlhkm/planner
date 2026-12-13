@@ -71,3 +71,102 @@ function monthKey_(val, txt, tz) {
   const y = m[2].length === 2 ? 2000 + Number(m[2]) : Number(m[2]);
   return y + '-' + ('0' + (mi + 1)).slice(-2);
 }
+
+/* ------------------------------------------------------------------ */
+/* Net worth tab in the app: every account × month, and the history    */
+/* ------------------------------------------------------------------ */
+
+/** Simple typed arithmetic such as "=968.81+0.58" counts as an input, not a formula. */
+function isInputFormula_(fx) { return !fx || /^=[\d\s.+\-*\/()]+$/.test(fx); }
+
+/**
+ * The Net Worth tab for the app's Net worth screen:
+ *   months  [{key, label}] of the planner columns (C..O)
+ *   groups  [{name, cur, rows:[{name, unit, vals[], input[]}], total:{name, vals[]}}]
+ *           (€ rows are edited in Cash Flow → Balance check, so they count as inputs)
+ *   totals  {rm[], eur[], rate[]} per month
+ *   history [{key, label, rm}] from NET WORTH HISTORY (Aug 2024 onwards)
+ */
+function getNetWorthDetail() {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  const sh = ss.getSheetByName(BAL.NW);
+  if (!sh) return null;
+  const n = Math.min(sh.getLastRow(), 200) - 3;
+  const rng = sh.getRange(4, 2, n, 14);
+  const v = rng.getValues(), d = rng.getDisplayValues(), f = rng.getFormulas();
+  const keys = v[0].slice(1).map((x, i) => monthKey_(x, d[0][i + 1], tz));
+  const out = { months: keys.map((k, i) => ({ key: k, label: d[0][i + 1] })), current: currentCol_(keys, tz),
+    groups: [], totals: {}, history: [] };
+  let g = null, r;
+  for (r = 1; r < n; r++) {
+    const label = String(d[r][0]).trim();
+    if (!label) continue;
+    if (/^NET WORTH HISTORY/i.test(label)) break;
+    if (label === label.toUpperCase() && !d[r].slice(1).some(Boolean)) {
+      if (label === 'SUMMARY') { g = null; continue; }
+      const m = label.match(/\b([A-Z]{3})\b/);
+      g = { name: label, cur: m ? m[1] : null, rows: [], total: null };
+      out.groups.push(g);
+      continue;
+    }
+    const vals = v[r].slice(1).map(x => (typeof x === 'number' ? x : null));
+    if (!g) {
+      if (/^Net Worth \(RM\)$/i.test(label)) out.totals.rm = vals;
+      if (/^Net Worth \(EUR\)$/i.test(label)) out.totals.eur = vals;
+      if (/^1 EUR to MYR$/i.test(label)) out.totals.rate = vals;
+      continue;
+    }
+    if (/^Total/i.test(label)) { g.total = { name: label, vals: vals }; continue; }
+    const unit = /\(g\)/i.test(label) ? 'g' : /price/i.test(label) ? 'RM/g' : g.cur || (/\(RM\)/.test(label) ? 'MYR' : '');
+    g.rows.push({ name: label, unit: unit, vals: vals,
+      input: g.cur === 'EUR' ? keys.map(() => true) : f[r].slice(1).map(isInputFormula_) });
+  }
+  for (; r < n; r++) if (String(d[r][0]).trim() === 'Month') break;
+  if (r < n) {
+    const col = d[r].findIndex(x => /^Net worth \(RM\)$/i.test(String(x).trim()));
+    for (let i = r + 1; col > 0 && i < n; i++) {
+      const lab = String(d[i][0]).trim();
+      if (!lab) break;
+      const k = monthKey_(v[i][0], lab, tz), x = v[i][col];
+      if (k && typeof x === 'number') out.history.push({ key: k, label: lab, rm: x });
+    }
+  }
+  return out;
+}
+
+/**
+ * Save month-end figures. p = { key:'2027-01', values:[{group, cur, name, value}] } – value null clears.
+ * € accounts go to Cash Flow → Balance check (Net Worth reads them); the rest to Net Worth itself.
+ * Formula cells are left alone. Returns the refreshed getNetWorthDetail().
+ */
+function setMonthEnd(p) {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  return withLock_(() => {
+    const nb = nwBlock_(ss, tz), bb = balanceBlock_(ss, tz);
+    if (!nb) throw new Error('Net Worth tab not found.');
+    const ci = nb.keys.indexOf(p.key), bci = bb ? bb.keys.indexOf(p.key) : -1;
+    if (ci < 0) throw new Error('That month is not in the Net Worth tab.');
+    const write = (cell, value) => {
+      if (!isInputFormula_(cell.getFormula())) return;
+      if (value === null || value === '' || value === undefined) cell.clearContent(); else cell.setValue(Number(value));
+    };
+    (p.values || []).forEach(x => {
+      if (x.cur === 'EUR') {
+        const r = bb ? bb.labels.indexOf(String(x.name).replace(/\s*\(EUR\)$/i, '')) : -1;
+        if (r >= 0 && bci >= 0) write(bb.sh.getRange(bb.firstRow + r, bb.firstCol + bci), x.value);
+        return;
+      }
+      let group = '';
+      for (let i = 1; i < nb.end; i++) {
+        const label = String(nb.d[i][0]).trim();
+        if (!label) continue;
+        if (label === label.toUpperCase() && !nb.d[i].slice(1).some(Boolean)) { group = label; continue; }
+        if (group === x.group && label === x.name) { write(nb.sh.getRange(nb.row0 + i, nb.col0 + ci), x.value); break; }
+      }
+    });
+    SpreadsheetApp.flush();
+    return getNetWorthDetail();
+  });
+}
