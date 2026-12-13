@@ -175,6 +175,7 @@ select{background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),
 .bar{height:8px;border-radius:99px;background:var(--field);overflow:hidden;margin:14px 0 8px}
 .bar i{display:block;height:100%;border-radius:99px;background:var(--good);transition:width .5s var(--ease)}
 .bar{position:relative} .bar .mk{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--text);opacity:.45;border-radius:1px}
+.pace{margin-top:14px;padding-top:12px;border-top:1px solid var(--line)} .pace .bar{height:5px;margin:8px 0 6px}
 .bar.neu i{background:var(--accent);opacity:.75}
 .mnav .badge{margin-left:8px;vertical-align:2px;font-size:11.5px}
 .badge.open{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent)}
@@ -868,22 +869,34 @@ function renderMonth() {
   const spent = c.totals.expense[i] || 0, budget = (c.budget && c.budget.expense) || 0, left = r2(budget - spent);
   const expIncome = c.expectedIncome || (c.budget && c.budget.income) || 0, plannedSave = (c.budget && c.budget.saving) || 0;
   const T = c.targets || {needs: 0.3, wants: 0.15, savings: 0.5};
+  const planSave = expIncome ? expIncome * T.savings : plannedSave;   // same rule as Needs / Wants
 
-  // --- spending vs budget (both states) + pace in the current open month
-  let paceLine = '', marker = '';
+  // --- spending vs budget (both states); pace only for the current open month, on day-to-day spending:
+  // fixed bills (Recurring tab categories) and trip-tagged entries are left out of pace.
+  let paceH = '';
   if (budget > 0 && st.current && !st.closed) {
-    const exp = budget * st.D / st.N, dl = st.N - st.D + 1, diff = spent - exp;
-    marker = `<span class="mk" style="left:${Math.min(100, exp / budget * 100).toFixed(1)}%" title="Expected by today ${fmt0(exp)}"></span>`;
-    paceLine = `<div class="small muted" style="margin-top:4px">${left > 0 ? `${fmt0(left / dl)}/day to stay on plan · ` : ''}${Math.abs(diff) < 1 ? 'on pace' :
-      diff < 0 ? `<span style="color:var(--good)">${fmt0(-diff)} under pace</span>` : `<span style="color:${diff > budget * 0.1 ? 'var(--bad)' : 'var(--amber, var(--muted))'}">${fmt0(diff)} over pace</span>`} <span style="color:var(--faint)">(expected ${fmt0(exp)} by today)</span></div>`;
+    const exp = new Set(c.expenses.map(e => e.name)), rec = new Set((S.data.lists.recurring || []).filter(n => exp.has(n)));
+    const fixed = c.expenses.filter(e => rec.has(e.name)).reduce((a, e) => a + (e.vals[i] || 0), 0);
+    const fixedBud = c.expenses.filter(e => rec.has(e.name)).reduce((a, e) => a + (e.budget || 0), 0);
+    const trip = S.data.tx.filter(t => t.row && t.trip && t.date.slice(0, 7) === m.key && exp.has(t.cat) && !rec.has(t.cat)).reduce((a, t) => a + t.amount, 0);
+    const dSpent = r2(spent - fixed - trip), dBud = r2(budget - fixedBud);
+    if (dBud > 0) {
+      const expd = dBud * st.D / st.N, dl = st.N - st.D + 1, diff = dSpent - expd, dLeft = dBud - dSpent;
+      const mk = `<span class="mk" style="left:${Math.min(100, expd / dBud * 100).toFixed(1)}%" title="Expected by today ${fmt0(expd)}"></span>`;
+      paceH = `<div class="pace"><div class="row small"><span><b>Day-to-day</b> <span class="num">${fmt(dSpent)}</span> <span class="muted">of ${fmt0(dBud)}</span></span>
+          <span class="small">${Math.abs(diff) < 1 ? '<span class="muted">on pace</span>' : diff < 0 ? `<span style="color:var(--good)">${fmt0(-diff)} under pace</span>`
+            : `<span style="color:${diff > dBud * 0.1 ? 'var(--bad)' : 'var(--amber)'}">${fmt0(diff)} over pace</span>`}</span></div>
+        ${bar(dSpent, dBud).replace('</div>', mk + '</div>')}
+        <div class="small muted">${dLeft > 0 ? `${fmt0(dLeft / dl)}/day to stay on plan` : `<span style="color:var(--bad)">${fmt0(-dLeft)} over the day-to-day budget</span>`} · expected ${fmt0(expd)} by today</div>
+        <div class="tiny" style="color:var(--faint);margin-top:4px">Fixed bills ${fmt0(fixed)} and trip spending ${fmt0(trip)} are not counted in pace.</div></div>`;
+    }
   }
-  const barH = budget > 0 ? bar(spent, budget).replace('</div>', marker + '</div>') : '';
   const leftTxt = !budget ? 'No spending budget in Cash Flow (MONTHLY BUDGET on TOTAL EXPENSE)'
     : left >= 0 ? fmt(left) + ' left' + (st.current && !st.closed ? ` · day ${st.D} of ${st.N}` : '') : '<b>' + fmt(-left) + ' over budget</b>';
   let h = `<div class="card"><div class="sec">Spent this month</div>
     <div class="row" style="align-items:baseline"><div class="big num">${fmt(spent)}</div>${budget ? `<div class="muted small">of ${fmt0(budget)}</div>` : ''}</div>
-    ${barH}
-    <div class="small" style="color:${left < 0 && budget ? 'var(--bad)' : 'var(--muted)'}">${leftTxt}</div>${paceLine}`;
+    ${budget > 0 ? bar(spent, budget) : ''}
+    <div class="small" style="color:${left < 0 && budget ? 'var(--bad)' : 'var(--muted)'}">${leftTxt}</div>${paceH}`;
   if (st.closed) {
     const inc = c.totals.income[i] || 0, sav = c.totals.saving[i] || 0;
     h += `<div class="stats"><div><span>Income</span><b class="num">${fmt0(inc)}</b></div>
@@ -892,7 +905,7 @@ function renderMonth() {
   } else {
     h += `<div class="stats"><div><span>Received so far</span><b class="num">${fmt0(c.totals.income[i])}</b></div>
       <div><span>Expected income</span><b class="num">${expIncome ? fmt0(expIncome) : '—'}</b></div>
-      <div><span>Planned saving</span><b class="num">${plannedSave ? fmt0(plannedSave) : '—'}</b></div></div></div>`;
+      <div><span>Planned saving</span><b class="num">${planSave ? fmt0(planSave) : '—'}</b></div></div></div>`;
   }
   h += accountsCard();
 
@@ -906,7 +919,7 @@ function renderMonth() {
       }).join('') + '</div>';
   } else {
     const nd = (c.check.needs[0] || [])[i] || 0, wt = (c.check.wants[0] || [])[i] || 0, sv = c.totals.saving[i] || 0;
-    const tN = expIncome * T.needs, tW = expIncome * T.wants, tS = plannedSave || expIncome * T.savings;
+    const tN = expIncome * T.needs, tW = expIncome * T.wants, tS = planSave;
     const meter = (n, act, tgt, note) => `<div class="meter"><div class="row"><span>${n}</span><span class="small num">${note || `<b>${fmt0(act)}</b> <span class="muted">/ ${tgt ? fmt0(tgt) : '—'}</span>`}</span></div>${tgt ? bar(Math.min(act, tgt), tgt, 'neu') : ''}</div>`;
     h += `<div class="card"><div class="sec">Needs · Wants · Savings <span class="tiny">Projected · salary expected ~${esc(st.salaryLabel)}</span></div>
       ${meter(`Needs <span class="muted small">${pct0(T.needs)}</span>`, nd, tN)}
