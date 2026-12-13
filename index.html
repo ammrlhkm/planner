@@ -826,12 +826,6 @@ function fmtAny(n, cur) {
   if (cur === 'MYR') return 'RM' + Number(n || 0).toLocaleString('en-MY', {minimumFractionDigits: 2, maximumFractionDigits: 2});
   return fmtC(n, cur);
 }
-/** "Dec 26" → "2026-12" (fallback when the script doesn't send asOfKey). */
-function monthKeyOf(label) {
-  const m = String(label || '').trim().match(/^([A-Za-z]{3})[a-z]*\.?\s+'?(\d{2}|\d{4})$/);
-  const mi = m ? MON.findIndex(x => x.toLowerCase() === m[1].toLowerCase()) : -1;
-  return mi < 0 ? '' : (m[2].length === 2 ? 2000 + +m[2] : +m[2]) + '-' + pad(mi + 1);
-}
 /** Group currency from its heading ("EUR ACCOUNTS" → EUR); null for e.g. GOLD. */
 const groupCur = g => { const m = g.name.match(/\b([A-Z]{3})\b/); return m ? m[1] : null; };
 /** The account name the app uses for a Net Worth row: "Splitwise (EUR)" ↔ Splitwise; an MYR row
@@ -841,83 +835,41 @@ function acctKey(name, cur) {
   if (cur === 'EUR') { const bare = name.replace(/\s*\(EUR\)$/i, ''); return pay.includes(bare) ? bare : name; }
   return pay.includes(name) ? `${name} (${cur})` : name;
 }
-/**
- * Live balances: the latest Net Worth month-end figure + everything after that month –
- * transactions (income +, expense/saving −; a Swile payment over the limit takes the top-up from BP),
- * recurring items posted in the Recurring tab, and transfers. A transaction made by a transfer
- * (saving "Transfer to MYR" with a ref) is skipped: the transfer already moves that money.
- */
-const keyLabel = k => MON[+k.slice(5, 7) - 1] + ' ' + k.slice(2, 4);
-function liveBalances() {
-  const nw = S.data.netWorth; if (!nw) return null;
-  const col = nw.asOfKey || monthKeyOf(nw.asOf); if (!col) return null;
-  // A month's balances can't be from after it ended: in December, a "Dec 26" column still holds
-  // end-of-November figures, so December's entries must count. Cap at the last finished month.
-  const now = new Date(), done = isoOf(new Date(now.getFullYear(), now.getMonth() - 1, 1)).slice(0, 7);
-  const base = col < done ? col : done;
-  const type = {}; S.data.lists.cats.forEach(c => type[c.name] = c.type);
-  const eurO = nw.summary.find(x => /EUR/.test(x.name)), rmO = nw.summary.find(x => /RM/.test(x.name));
-  const rate = nw.rate || (eurO && rmO && eurO.value ? rmO.value / eurO.value : 0);
-  const curOf = {}; transferAccounts().forEach(a => curOf[a.name] = a.cur);
-  const delta = {}, n = {};
-  const add = (acct, v) => { if (!acct || !v) return; delta[acct] = r2((delta[acct] || 0) + v); n[acct] = (n[acct] || 0) + 1; };
-  S.data.tx.forEach(t => {
-    if ((t.date || '').slice(0, 7) <= base || /^Transfer\b/.test(t.notes || '')) return;
-    const sign = type[t.cat] === 'Income' ? 1 : -1;
-    if (t.account === 'Swile' && (t.swile || t.topup)) { add('Swile', sign * (t.swile || 0)); add('BP', sign * (t.topup || 0)); }
-    else add(t.account, sign * t.amount);
+/** Show a saved transfer at once; the sheet's own figures replace these on the next refresh. */
+function bumpLocal(name, cur, delta) {
+  const nw = S.data.netWorth; if (!nw || !delta) return;
+  nw.groups.forEach(g => { if (groupCur(g) !== cur) return;
+    const x = g.items.find(i => acctKey(i.name, cur) === name); if (!x) return;
+    x.value = r2((x.value || 0) + delta); x.text = fmtAny(x.value, cur);
+    if (g.total) { g.total.value = r2((g.total.value || 0) + delta); g.total.text = fmtAny(g.total.value, cur); }
   });
-  (nw.recurring || []).forEach(r => r.flows.forEach(f => { if (f.key > base) add(r.account, (type[r.cat] === 'Income' ? 1 : -1) * f.amount); }));
-  (S.data.transfers || []).forEach(x => {
-    if ((x.date || '').slice(0, 7) <= base) return;
-    const toCur = curOf[x.to] || x.rcur || x.cur;
-    if (!isMonthlyTr(x)) add(x.from, -x.amount);   // monthly: Recurring already took the €
-    add(x.to, x.received || (toCur === x.cur ? x.amount : x.cur === 'EUR' && toCur === 'MYR' && rate ? r2(x.amount * rate) : 0));
-  });
-  return {delta, n, rate, eurO, rmO, base, recurring: !!nw.recurring};
 }
 
+/** Balances straight from the sheet: Net Worth's latest column (its € rows are Cash Flow's Balance
+ *  check, which the script moves with every entry and transfer the app saves) + this month's Difference. */
 function accountsCard() {
   const nw = S.data.netWorth && S.data.netWorth.groups && S.data.netWorth.groups.length ? S.data.netWorth : null, trs = S.data.transfers;
   if (!nw && !trs) return '';
-  const live = nw && liveBalances();
-  let h = `<div class="card acct"><div class="sec"><div>Accounts${nw ? ` <span class="tiny">· ${live ? 'live from end ' + keyLabel(live.base) : esc(nw.asOf)}</span>` : ''}</div>
+  const chk = nw && nw.check, off = chk && Math.abs(chk.diff) >= 0.005;
+  let h = `<div class="card acct"><div class="sec"><div>Accounts${nw ? ` <span class="tiny">· ${esc(nw.asOf)}${chk && !off ? ' · <span style="color:var(--good)">✓ balanced</span>' : ''}</span>` : ''}</div>
     ${trs ? '<button class="linkbtn" data-sheet="transfer" style="padding:0">Transfer</button>' : ''}</div>`;
+  if (off) h += `<div class="note" style="margin:0 0 10px">Balance check is off by <b>${esc(chk.text || fmt(chk.diff))}</b> – the accounts and the sheet don't match. Fix it in Cash Flow → Balance check.</div>`;
   if (nw) {
-    let dEur = 0, dMyr = 0;
-    /** Rows of a group with live values; its total moves by the same amount. */
-    const rowsOf = g => {
-      const cur = groupCur(g); let gd = 0;
-      const rows = g.items.filter(x => !/price/i.test(x.name)).map(x => {
-        const k = cur ? acctKey(x.name, cur) : null, d = (live && k && live.delta[k]) || 0; gd += d;
-        const val = (x.value || 0) + d;
-        return {x, k, d, show: !!(x.value || d), text: cur && d ? fmtAny(val, cur) : x.text};
-      });
-      if (cur === 'EUR') dEur += gd; else if (cur === 'MYR') dMyr += gd;
-      const total = g.total && (cur && gd ? fmtAny((g.total.value || 0) + gd, cur) : g.total.text);
-      return {rows: rows.filter(r => r.show), total};
-    };
-    const kv = r => {
-      const open = S.accOpen === r.k && r.d;
-      return `<div class="kv" ${r.d ? `data-acc="${esc(r.k)}" style="cursor:pointer"` : ''}><span>${esc(r.x.name)}</span><span class="num">${esc(r.text)}</span></div>`
-        + (open ? `<div class="hint" style="margin:0 0 6px">End ${keyLabel(live.base)}: ${esc(r.x.text)} · since then ${r.d > 0 ? '+' : '−'}${fmtAny(Math.abs(r.d), groupCur(nw.groups.find(g => g.items.includes(r.x))))} (${live.n[r.k]} entr${live.n[r.k] > 1 ? 'ies' : 'y'})</div>` : '');
-    };
-    const [first, ...rest] = nw.groups, f = rowsOf(first);
-    h += f.rows.map(kv).join('') + (first.total ? `<div class="kv tot"><span>${esc(first.total.name)}</span><span class="num">${esc(f.total)}</span></div>` : '');
-    const others = rest.map(g => ({g, ...rowsOf(g)})).filter(o => o.rows.length || o.g.total);
+    const items = g => g.items.filter(x => x.value && !/price/i.test(x.name));
+    const kv = x => `<div class="kv"><span>${esc(x.name)}</span><span class="num">${esc(x.text)}</span></div>`;
+    const [first, ...rest] = nw.groups;
+    h += items(first).map(kv).join('') + (first.total ? `<div class="kv tot"><span>${esc(first.total.name)}</span><span class="num">${esc(first.total.text)}</span></div>` : '');
+    const others = rest.filter(g => items(g).length || g.total);
     if (S.nwMore) {
-      others.forEach(({g, rows, total}) => {
+      others.forEach(g => {
         const open = !!S.nwOpen[g.name];
-        h += `<button class="grp ${open ? 'open' : ''}" data-nw="${esc(g.name)}"><span class="n">${esc(niceGroup(g.name))}</span><span class="v num">${total ? esc(total) : ''}</span>${CHEV}</button>`
-          + (open ? `<div class="sub">${rows.map(kv).join('')}</div>` : '');
+        h += `<button class="grp ${open ? 'open' : ''}" data-nw="${esc(g.name)}"><span class="n">${esc(niceGroup(g.name))}</span><span class="v num">${g.total ? esc(g.total.text) : ''}</span>${CHEV}</button>`
+          + (open ? `<div class="sub">${items(g).map(kv).join('')}</div>` : '');
       });
-      const eurO = nw.summary.find(x => /EUR/.test(x.name)), rmO = nw.summary.find(x => /RM/.test(x.name));
-      const rate = live && live.rate, moved = live && (dEur || dMyr) && rate && rmO;
-      const rmV = moved ? rmO.value + dEur * rate + dMyr : null;
-      const eurT = moved ? fmt(rmV / rate) : eurO && eurO.text, rmT = moved ? fmtAny(rmV, 'MYR') : rmO && rmO.text;
-      if (eurT || rmT) h += `<div class="nw"><span class="muted small">Net worth</span><span class="num"><b>${esc(eurT || rmT)}</b>${eurT && rmT ? ` <span class="muted small">· ${esc(rmT)}</span>` : ''}</span></div>`;
+      const eur = nw.summary.find(x => /EUR/.test(x.name)), rm = nw.summary.find(x => /RM/.test(x.name));
+      if (eur || rm) h += `<div class="nw"><span class="muted small">Net worth</span><span class="num"><b>${esc((eur || rm).text)}</b>${eur && rm ? ` <span class="muted small">· ${esc(rm.text)}</span>` : ''}</span></div>`;
     }
-    if (others.length) h += `<button class="linkbtn" data-act="nwmore" style="margin-top:6px">${S.nwMore ? 'Hide' : 'Show ' + others.map(o => niceGroup(o.g.name)).join(' & ')}</button>`;
+    if (others.length) h += `<button class="linkbtn" data-act="nwmore" style="margin-top:6px">${S.nwMore ? 'Hide' : 'Show ' + others.map(g => niceGroup(g.name)).join(' & ')}</button>`;
   }
   const key = S.data.cash.months[S.monthIdx].key;
   const list = (trs || []).filter(x => (x.date || '').slice(0, 7) === key).sort((a, b) => b.date > a.date ? 1 : b.date < a.date ? -1 : (b.row || 1e9) - (a.row || 1e9));
@@ -931,7 +883,7 @@ function trRow(x) {
   const sub = shortDate(x.date) + (note ? ' · ' + esc(note) : '') + (x.pending ? ' · <span class="pend">waiting to sync</span>' : '');
   let more = '';
   if (open) {
-    more = `<div class="more">${linked ? 'Also in Transactions as a saving (Transfer to MYR).' : isMonthlyTr(x) ? 'The € side comes from Recurring.' : 'Not counted in Cash Flow.'}
+    more = `<div class="more">${linked ? 'Also in Transactions as a saving (Transfer to MYR).' : isMonthlyTr(x) ? 'Counted through Recurring (Transfer to MYR).' : 'Not counted in Cash Flow.'} Deleting it puts both balances back.
       <div class="row">${x.pending ? `<button class="btn small" data-unq="${esc(x.pending)}" style="color:var(--bad)">Remove</button>`
         : S.confirm === key ? `<button class="btn small danger" data-deltr="${x.row}">Delete</button><button class="btn small" data-act="cancel">Cancel</button>`
         : `<button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
@@ -1163,7 +1115,7 @@ const isMonthlyTr = x => (x.notes || '').indexOf(MONTHLY_TAG) === 0;
 /** "Monthly" is preselected when sending from the account the Recurring "Transfer to MYR" uses. */
 function defaultTrMode(from) {
   const r = ((S.data.netWorth || {}).recurring || []).find(x => x.cat === 'Transfer to MYR');
-  return r && r.account === from ? 'monthly' : 'none';
+  return r && r.account === from ? 'monthly' : 'saving';
 }
 function trAccts() {
   const A = transferAccounts(), sh = S.sh;
@@ -1172,7 +1124,7 @@ function trAccts() {
 function trHint() {
   const sh = S.sh, {fa, ta} = trAccts(), a = parseAmt(sh.amount), r = parseAmt(sh.received);
   if (fa.name === ta.name) return '<span style="color:var(--bad)">Pick two different accounts.</span>';
-  if (fa.cur !== ta.cur) return a > 0 && r > 0 ? `Rate: 1 ${fa.cur} = <b>${(r / a).toFixed(4)} ${ta.cur}</b>` : 'Received amount is optional – add it to keep the rate.';
+  if (fa.cur !== ta.cur) return a > 0 && r > 0 ? `Rate: 1 ${fa.cur} = <b>${(r / a).toFixed(4)} ${ta.cur}</b>` : `Enter what arrived in ${esc(ta.name)} – its ${ta.cur} balance is updated with it.`;
   return '';
 }
 function transferForm(dateNotes) {
@@ -1191,18 +1143,19 @@ function transferForm(dateNotes) {
       : `<div class="lbl">Amount</div><div class="amount sm"><span class="cur">${sym(fa.cur)}</span><input data-in="amount" inputmode="decimal" placeholder="0.00" value="${esc(sh.amount)}"></div>`}
     <div class="hint" id="shHint">${trHint()}</div>
     ${canSave ? `<div class="lbl">This transfer is</div>
-      <div class="seg">${[['monthly', 'Monthly'], ['saving', 'Extra saving'], ['none', 'Neither']].map(([k, l]) => `<button data-k="mode" data-v="${k}" class="${sh.mode === k ? 'on' : ''}">${l}</button>`).join('')}</div>
-      <div class="hint">${{monthly: 'Your monthly transfer, already in Recurring – only the money received is added here.',
-        saving: 'A one-off extra – also logged as “Transfer to MYR” (saving) in Cash Flow.', none: 'Just moving money – not counted in Cash Flow.'}[sh.mode]}</div>` : ''}
+      <div class="seg">${[['monthly', 'Monthly (in Recurring)'], ['saving', 'Extra saving']].map(([k, l]) => `<button data-k="mode" data-v="${k}" class="${sh.mode === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+      <div class="hint">${{monthly: 'Fills this month’s “Transfer to MYR” in Recurring (if still empty) – Cash Flow counts it as saving.',
+        saving: 'A one-off extra – logged as “Transfer to MYR” (saving) in Transactions.'}[sh.mode] || ''}</div>` : ''}
     ${dateNotes}`;
 }
 async function saveTransfer() {
   const sh = S.sh, {fa, ta} = trAccts(), a = r2(parseAmt(sh.amount)), r = r2(parseAmt(sh.received)), cross = fa.cur !== ta.cur;
   if (fa.name === ta.name) return toast('Pick two different accounts.', [], {err: true});
   if (!(a > 0)) return toast('Enter the amount.', [], {err: true});
-  const canSave = fa.pay && fa.cur === 'EUR' && ta.cur !== 'EUR', saving = canSave && sh.mode === 'saving';
-  const notes = canSave && sh.mode === 'monthly' ? MONTHLY_TAG + (sh.notes.trim() ? ' · ' + sh.notes.trim() : '') : sh.notes.trim();
-  const p = {date: sh.date, from: fa.name, to: ta.name, amount: a, cur: fa.cur, received: cross ? r : 0, rcur: cross ? ta.cur : fa.cur, notes, saving};
+  if (cross && !(r > 0)) return toast('Enter the amount received – the ' + ta.cur + ' balance needs it.', [], {err: true});
+  const canSave = fa.pay && fa.cur === 'EUR' && ta.cur !== 'EUR', mode = canSave ? sh.mode : 'none', saving = mode === 'saving';
+  const notes = mode === 'monthly' ? MONTHLY_TAG + (sh.notes.trim() ? ' · ' + sh.notes.trim() : '') : sh.notes.trim();
+  const p = {date: sh.date, from: fa.name, to: ta.name, amount: a, cur: fa.cur, received: cross ? r : 0, rcur: ta.cur, notes, mode, saving};
   const local = {transfer: Object.assign({row: null, ref: ''}, p, {rcur: cross && r ? ta.cur : ''})};
   if (saving) local.tx = {date: p.date, cat: 'Transfer to MYR', item: 'Transfer → ' + p.to, amount: a, account: p.from, trip: '', notes: 'Transfer · ref pending', row: null, swile: 0, topup: 0};
   const btn = $('shSave'); btn.disabled = true; btn.textContent = 'Saving…';
@@ -1211,8 +1164,9 @@ async function saveTransfer() {
     closeSheet();
     if (out.queued) { renderAll(); toast("Saved on this phone · syncs when you're back online"); return; }
     (S.data.transfers = S.data.transfers || []).push(out.res.entry); if (out.res.tx) S.data.tx.push(out.res.tx);
+    bumpLocal(fa.name, fa.cur, -a); bumpLocal(ta.name, ta.cur, cross ? r : a);
     renderAll(); toast(`Transferred ${fmtAny(a, fa.cur)} · ${esc(fa.name)} → ${esc(ta.name)}`);
-    softRefresh();
+    refresh(true);   // the sheet's balances and Difference
   } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save'; }
 }
 
@@ -1550,8 +1504,6 @@ async function listClick(e) {
   const dtr = e.target.closest('[data-deltr]');
   if (dtr) { const x = (S.data.transfers || []).find(r => r.row === +dtr.dataset.deltr);
     try { await run('deleteTransfer', x.row, {from: x.from, amount: x.amount}); S.open = S.confirm = null; toast('Transfer deleted'); await refresh(true); } catch (err) { fail(err); } return; }
-  const acc = e.target.closest('[data-acc]');
-  if (acc) { S.accOpen = S.accOpen === acc.dataset.acc ? null : acc.dataset.acc; return renderMonth(); }
   const nwb = e.target.closest('[data-nw]');
   if (nwb) { S.nwOpen[nwb.dataset.nw] = !S.nwOpen[nwb.dataset.nw]; return renderMonth(); }
   const fc = e.target.closest('[data-fcat]');

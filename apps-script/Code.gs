@@ -1,0 +1,770 @@
+/**
+ * Planner 2027 – Quick Expense API
+ * ---------------------------------
+ * Bound to the "Planner 2027" spreadsheet (Extensions → Apps Script).
+ * Writes one-off entries to the Transactions tab and reads the totals the
+ * sheet already calculates (Cash Flow, Travel, Settings) – the app never
+ * does its own budget maths, so it always agrees with your Dashboard.
+ *
+ * Only the columns you normally type are written:
+ *   B Date · D Category · E Item · F Amount · G Account · J Trip / Tag · K Notes
+ * Formula columns (C Month, H Swile paid, I BP top-up) are never touched.
+ *
+ * Every entry written or deleted through the app also moves the matching account in
+ * Cash Flow → BALANCE CHECK (current month) by the same amount the sheet balance moves,
+ * so "Difference" stays where it was. See "Account balances" below.
+ *
+ * Other files in this project: netWorth.gs (Accounts panel), transfers.gs (Transfers tab).
+ */
+
+const CFG = {
+  TX_SHEET: 'Transactions',
+  TX_FIRST_ROW: 5,
+  COL: { DATE: 2, CAT: 4, ITEM: 5, AMOUNT: 6, ACCOUNT: 7, SWILE: 8, TOPUP: 9, TRIP: 10, NOTES: 11 },
+
+  SETTINGS_SHEET: 'Settings',
+  CAT_RANGE: 'B21:E40',        // Category · Type · Group · Monthly budget
+  ACCOUNT_RANGE: 'B50:B59',
+  SWILE_LIMIT_CELL: 'C18',
+
+  RECURRING_SHEET: 'Recurring',
+  RECURRING_CAT_RANGE: 'C6:C30',
+
+  TRAVEL_SHEET: 'Travel',
+  TRIP_RANGE: 'B5:H19',         // Trip · Dates · Notes · Budget · Spent · Remaining · % used
+
+  CASH_SHEET: 'Cash Flow',
+  CASH_RANGE: 'B1:V60',         // index 0 = column B
+  CASH_HEADER_ROW: 4,
+  CASH_FIRST_MONTH_IDX: 2,      // column D
+  CASH_LAST_MONTH_IDX: 15,      // column Q
+  CASH_BUDGET_IDX: 18,          // column T (MONTHLY BUDGET)
+};
+
+/* ------------------------------------------------------------------ */
+/* API entry – the installable app (hosted on GitHub Pages) talks here */
+/* ------------------------------------------------------------------ */
+/*
+ * Deploy as Web app → Execute as: Me · Who has access: Anyone.
+ * "Anyone" is needed so your phone app can reach it from github.io, but
+ * nothing is readable or writable without your secret key: run setupKey()
+ * once from the editor and copy the key from the log into the app.
+ */
+
+const ACTIONS = {
+  getData: getData,
+  addTx: addTx,
+  deleteTx: deleteTx,
+  addTripEntry: addTripEntry,
+  deleteTripEntry: deleteTripEntry,
+  addTransfer: addTransfer,
+  deleteTransfer: deleteTransfer,
+  saveShortcut: saveShortcut,
+  deleteShortcut: deleteShortcut,
+  setTheme: setTheme,
+};
+
+function doPost(e) {
+  let out;
+  try {
+    const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    checkKey_(req.key);
+    const fn = ACTIONS[req.action];
+    if (!fn) throw new Error('Unknown action: ' + req.action);
+    out = { ok: true, result: fn.apply(null, req.args || []) };
+  } catch (err) {
+    out = { ok: false, error: String(err && err.message || err) };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out)).setMimeType(ContentService.MimeType.JSON);
+}
+
+/** Opening the URL in a browser just shows that the API is alive – no data. */
+function doGet() {
+  return ContentService.createTextOutput(JSON.stringify({ ok: true, app: 'Planner 2027 API' }))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/** Run once from the editor (▶ Run). Creates your secret key and prints it in the log. */
+function setupKey() {
+  const props = PropertiesService.getScriptProperties();
+  let key = props.getProperty('API_KEY');
+  if (!key) {
+    key = (Utilities.getUuid() + Utilities.getUuid()).replace(/-/g, '');
+    props.setProperty('API_KEY', key);
+  }
+  Logger.log('Your secret key (paste it into the app):\n' + key);
+  return key;
+}
+
+/** Run this if you ever need to lock out an old phone: makes a new key. */
+function resetKey() {
+  PropertiesService.getScriptProperties().deleteProperty('API_KEY');
+  return setupKey();
+}
+
+function checkKey_(key) {
+  const real = PropertiesService.getScriptProperties().getProperty('API_KEY');
+  if (!real) throw new Error('No key set yet – run setupKey() in Apps Script.');
+  if (typeof key !== 'string' || key.length !== real.length) throw new Error('Wrong key.');
+  let diff = 0;
+  for (let i = 0; i < real.length; i++) diff |= real.charCodeAt(i) ^ key.charCodeAt(i);
+  if (diff) throw new Error('Wrong key.');
+}
+
+/* ------------------------------------------------------------------ */
+/* Actions                                                             */
+/* ------------------------------------------------------------------ */
+
+/** Everything the app needs in one round trip. */
+function getData() {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  return {
+    lists: readLists_(ss),
+    tx: readTx_(ss, tz).rows,
+    cash: readCash_(ss, tz),
+    trips: readTrips_(ss, tz),
+    tripLog: readTripLog_(ss, tz).rows,
+    transfers: readTransfers_(ss, tz).rows,
+    netWorth: getNetWorth_(),
+    shortcuts: getShortcuts_(),
+    theme: PropertiesService.getUserProperties().getProperty('theme') || 'auto',
+  };
+}
+
+/**
+ * Add one transaction.
+ * p = { date:'yyyy-MM-dd', cat, item, amount, account, trip?, notes?, cid? }
+ */
+function addTx(p) {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  const L = readLists_(ss);
+  const amount = round2_(p.amount);
+  const item = String(p.item || '').trim();
+  const trip = String(p.trip || '').trim();
+
+  checkDate_(p.date);
+  if (!(amount > 0)) throw new Error('Amount must be more than 0.');
+  if (!item) throw new Error('Item is empty.');
+  if (!L.cats.some(c => c.name === p.cat)) throw new Error('Unknown category: ' + p.cat);
+  if (L.accounts.indexOf(p.account) < 0) throw new Error('Unknown account: ' + p.account);
+  if (trip && L.tripNames.indexOf(trip) < 0) throw new Error('Unknown trip: ' + trip);
+
+  return withLock_(() => once_(p.cid, () =>
+    writeTx_(ss, tz, { date: p.date, cat: p.cat, item: item, amount: amount, account: p.account, trip: trip, notes: String(p.notes || '').trim() })));
+}
+
+/** Delete a transaction (rows below move up – formulas untouched). expect = { item, amount } */
+function deleteTx(row, expect) {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  return withLock_(() => {
+    const t = readTx_(ss, tz);
+    const cur = t.rows.filter(r => r.row === row)[0];
+    if (!cur || (expect && (cur.item !== expect.item || Math.abs(cur.amount - Number(expect.amount)) > 0.001))) {
+      throw new Error('That row changed in the sheet – refresh and try again.');
+    }
+    if (/\bref [0-9a-z]{4,}/i.test(cur.notes) && /Trip Log/.test(cur.notes)) {
+      throw new Error('This is a trip exchange – delete it from the trip instead.');
+    }
+    if (/\bref [0-9a-z]{4,}/i.test(cur.notes) && /^Transfer\b/.test(cur.notes)) {
+      throw new Error('This is part of a transfer – delete the transfer instead.');
+    }
+    deleteTxRow_(ss, row, t.last);
+    return true;
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Trip wallets (Trip Log tab)                                         */
+/* ------------------------------------------------------------------ */
+/*
+ * Exchange   € → foreign cash. Logged here AND in Transactions as Travel (+€),
+ *            because that is when the euros leave your account.
+ * Spend      paid from that cash. Logged here only (the € already left).
+ * Reconvert  leftover cash → €. Logged here AND in Transactions as Travel (−€),
+ *            so Cash Flow shows the exact net cost of the trip.
+ * Adjust     cash count difference (+ missing / − extra) so the wallet closes at 0.00.
+ */
+
+const TL = {
+  SHEET: 'Trip Log',
+  FIRST_ROW: 5,
+  COL: { DATE: 2, TRIP: 3, TYPE: 4, ITEM: 5, CAT: 6, CUR: 7, AMT: 8, EUR: 9, VAL: 10, ACCT: 11, NOTES: 12, REF: 13 },
+  TYPES: ['Spend', 'Exchange', 'Reconvert', 'Adjust'],
+};
+
+/**
+ * p = { cid, date, trip, type, cur, amount (local), eur (Exchange/Reconvert),
+ *       account (Exchange/Reconvert), item, cat (Spend), notes }
+ */
+function addTripEntry(p) {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  const L = readLists_(ss);
+  const sh = ensureTripLog_(ss);
+  const type = String(p.type || '');
+  const trip = String(p.trip || '').trim();
+  const cur = String(p.cur || '').trim().toUpperCase();
+  const amt = round2_(p.amount);
+  const eur = round2_(p.eur || 0);
+  const moves = type === 'Exchange' || type === 'Reconvert';
+
+  checkDate_(p.date);
+  if (TL.TYPES.indexOf(type) < 0) throw new Error('Unknown entry type.');
+  if (L.tripNames.indexOf(trip) < 0) throw new Error('Pick a trip from the Travel tab.');
+  if (!/^[A-Z]{3}$/.test(cur)) throw new Error('Currency must be a 3-letter code, e.g. SAR.');
+  if (cur === 'EUR') throw new Error('Euro payments go to Transactions – choose "€ card / account".');
+  if (type === 'Adjust' ? amt === 0 : !(amt > 0)) throw new Error('Enter the amount.');
+  if (moves && !(eur > 0)) throw new Error('Enter the € amount.');
+  if (moves && L.accounts.indexOf(p.account) < 0) throw new Error('Pick the € account.');
+  if (type === 'Spend' && !L.cats.some(c => c.name === p.cat)) throw new Error('Pick a category.');
+
+  let item = String(p.item || '').trim();
+  if (type === 'Spend' && !item) throw new Error('Enter what it was.');
+  if (type === 'Exchange') item = item || 'Exchange € → ' + cur;
+  if (type === 'Reconvert') item = item || 'Reconvert ' + cur + ' → €';
+  if (type === 'Adjust') item = item || 'Cash count difference';
+  const notes = String(p.notes || '').trim();
+
+  return withLock_(() => once_(p.cid, () => {
+    if (type === 'Reconvert') {
+      const bal = walletBalance_(readTripLog_(ss, tz).rows, trip, cur);
+      if (amt > bal + 0.001) throw new Error('Only ' + bal.toFixed(2) + ' ' + cur + ' left in this wallet.');
+    }
+    const ref = String(p.cid || Utilities.getUuid()).replace(/[^0-9a-z]/gi, '').slice(-8).toLowerCase();
+    const C = TL.COL;
+    const row = readTripLog_(ss, tz).last + 1;
+    if (row > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 200);
+    sh.getRange(row, C.DATE).setValue(Utilities.parseDate(p.date, tz, 'yyyy-MM-dd'));
+    sh.getRange(row, C.TRIP, 1, 7).setValues([[trip, type, item, type === 'Spend' ? p.cat : '', cur, amt, moves ? eur : '']]);
+    sh.getRange(row, C.ACCT, 1, 3).setValues([[moves ? p.account : '', notes, ref]]);
+
+    let tx = null;
+    if (moves) {
+      const rate = (amt / eur).toFixed(4);
+      tx = writeTx_(ss, tz, {
+        date: p.date, cat: 'Travel', account: p.account, trip: trip,
+        item: type === 'Exchange' ? 'Exchange € → ' + amt.toFixed(2) + ' ' + cur : 'Reconvert ' + amt.toFixed(2) + ' ' + cur + ' → €',
+        amount: type === 'Exchange' ? eur : -eur,
+        notes: 'Trip Log · 1 € = ' + rate + ' ' + cur + ' · ref ' + ref,
+      });
+    }
+    SpreadsheetApp.flush();
+    return { entry: { row: row, date: p.date, trip: trip, type: type, item: item, cat: type === 'Spend' ? p.cat : '', cur: cur,
+      amount: amt, eur: moves ? eur : 0, account: moves ? p.account : '', notes: notes, ref: ref }, tx: tx };
+  }));
+}
+
+/** Delete a Trip Log entry; an exchange/reconversion also removes its Transactions line. */
+function deleteTripEntry(row, expect) {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  const sh = ensureTripLog_(ss);
+  const C = TL.COL;
+  return withLock_(() => {
+    const t = readTripLog_(ss, tz);
+    const cur = t.rows.filter(r => r.row === row)[0];
+    if (!cur || (expect && (cur.item !== expect.item || Math.abs(cur.amount - Number(expect.amount)) > 0.001))) {
+      throw new Error('That row changed in the sheet – refresh and try again.');
+    }
+    if ((cur.type === 'Exchange' || cur.type === 'Reconvert') && cur.ref) {
+      const tx = readTx_(ss, tz);
+      const linked = tx.rows.filter(r => r.notes.indexOf('ref ' + cur.ref) >= 0)[0];
+      if (linked) deleteTxRow_(ss, linked.row, tx.last);
+    }
+    const last = t.last;
+    if (row < last) {
+      const n = last - row;
+      const a = sh.getRange(row + 1, C.DATE, n, 8).getValues();   // B..I
+      const b = sh.getRange(row + 1, C.ACCT, n, 3).getValues();   // K..M
+      sh.getRange(row, C.DATE, n, 8).setValues(a);
+      sh.getRange(row, C.ACCT, n, 3).setValues(b);
+    }
+    sh.getRange(last, C.DATE, 1, 8).clearContent();
+    sh.getRange(last, C.ACCT, 1, 3).clearContent();
+    SpreadsheetApp.flush();
+    return true;
+  });
+}
+
+function readTripLog_(ss, tz) {
+  const sh = ensureTripLog_(ss);
+  const first = TL.FIRST_ROW;
+  const n = Math.max(sh.getMaxRows() - first + 1, 1);
+  const v = sh.getRange(first, TL.COL.DATE, n, 12).getValues(); // B..M
+  const rows = [];
+  let last = first - 1;
+  for (let i = 0; i < v.length; i++) {
+    const r = v[i];
+    // B date, C trip, D type, E item, F cat, G cur, H amt, I eur, J value, K acct, L notes, M ref
+    if (r[0] === '' && r[1] === '' && r[2] === '' && r[6] === '') continue;
+    last = first + i;
+    rows.push({ row: first + i, date: toIso_(r[0], tz), trip: String(r[1]), type: String(r[2]), item: String(r[3]),
+      cat: String(r[4]), cur: String(r[5]).toUpperCase(), amount: num_(r[6]), eur: num_(r[7]),
+      account: String(r[9]), notes: String(r[10]), ref: String(r[11]) });
+  }
+  return { rows: rows, last: last };
+}
+
+function walletBalance_(rows, trip, cur) {
+  let c = 0;
+  rows.forEach(r => {
+    if (r.trip !== trip || r.cur !== cur) return;
+    const x = Math.round(r.amount * 100);
+    if (r.type === 'Exchange') c += x; else c -= x;   // Spend, Adjust, Reconvert reduce the cash
+  });
+  return c / 100;
+}
+
+/** Creates the Trip Log tab the first time it's needed. */
+function ensureTripLog_(ss) {
+  let sh = ss.getSheetByName(TL.SHEET);
+  if (sh) return sh;
+  const travel = ss.getSheetByName(CFG.TRAVEL_SHEET);
+  sh = ss.insertSheet(TL.SHEET, travel ? travel.getIndex() : ss.getNumSheets());
+  sh.setHiddenGridlines(true);
+  sh.getRange('B1').setValue('Trip Log').setFontSize(16).setFontWeight('bold');
+  sh.getRange('B2').setValue('Foreign-cash wallets per trip, filled by the Planner app. Exchange and Reconvert are also posted to Transactions as Travel (+€ / −€), so Cash Flow shows the exact net cost. Adjust = cash-count difference (+ missing / − extra).')
+    .setFontColor('#6b7280');
+  const head = ['Date', 'Trip', 'Type', 'Item', 'Category', 'Currency', 'Amount (local)', '€ paid / received', '€ value', 'Account', 'Notes', 'Ref'];
+  sh.getRange(4, 2, 1, head.length).setValues([head]);
+  sh.getRange('O3').setValue('Wallets (automatic)').setFontWeight('bold');
+  const sumHead = ['Trip', 'Currency', 'Bought', '€ paid', 'Rate (per €)', 'Spent', 'Adjust', 'Reconverted', '€ back', 'Balance', 'Net € cost'];
+  sh.getRange(4, 15, 1, sumHead.length).setValues([sumHead]);
+  [sh.getRange(4, 2, 1, head.length), sh.getRange(4, 15, 1, sumHead.length)].forEach(r =>
+    r.setFontWeight('bold').setBackground('#e6f4f2').setFontColor('#0f766e'));
+  sh.setFrozenRows(4);
+
+  // € value of each spend at the wallet's average exchange rate
+  sh.getRange('J5').setFormula('=MAP(C5:C,D5:D,G5:G,H5:H,LAMBDA(t,ty,cu,a,IF(OR(ty="Spend",ty="Adjust"),IFERROR(ROUND(a*SUMIFS(I5:I,C5:C,t,G5:G,cu,D5:D,"Exchange")/SUMIFS(H5:H,C5:C,t,G5:G,cu,D5:D,"Exchange"),2),""),"")))');
+  // wallet summary
+  const S = (col, type) => '=MAP(O5:O,P5:P,LAMBDA(t,c,IF(t="","",SUMIFS(' + col + '5:' + col + ',C5:C,t,G5:G,c,D5:D,"' + type + '"))))';
+  sh.getRange('O5').setFormula('=IFERROR(SORT(UNIQUE(FILTER({C5:C,G5:G},D5:D="Exchange"))),)');
+  sh.getRange('Q5').setFormula(S('H', 'Exchange'));
+  sh.getRange('R5').setFormula(S('I', 'Exchange'));
+  sh.getRange('S5').setFormula('=ARRAYFORMULA(IF(O5:O="",,IFERROR(Q5:Q/R5:R)))');
+  sh.getRange('T5').setFormula(S('H', 'Spend'));
+  sh.getRange('U5').setFormula(S('H', 'Adjust'));
+  sh.getRange('V5').setFormula(S('H', 'Reconvert'));
+  sh.getRange('W5').setFormula(S('I', 'Reconvert'));
+  sh.getRange('X5').setFormula('=ARRAYFORMULA(IF(O5:O="",,ROUND(Q5:Q-T5:T-U5:U-V5:V,2)))');
+  sh.getRange('Y5').setFormula('=ARRAYFORMULA(IF(O5:O="",,ROUND(R5:R-W5:W,2)))');
+
+  // formats
+  sh.getRange('B5:B').setNumberFormat('dd/mm/yyyy');
+  sh.getRange('H5:H').setNumberFormat('#,##0.00');
+  sh.getRange('I5:J').setNumberFormat('[$€]#,##0.00');
+  ['Q5:Q', 'T5:V', 'X5:X'].forEach(a => sh.getRange(a).setNumberFormat('#,##0.00'));
+  ['R5:R', 'W5:W', 'Y5:Y'].forEach(a => sh.getRange(a).setNumberFormat('[$€]#,##0.00'));
+  sh.getRange('S5:S').setNumberFormat('0.0000');
+  sh.getRange('J5:J').setFontColor('#6b7280');
+  sh.getRange('O5:Y').setBackground('#f8fafc');
+
+  // drop-downs
+  const dv = SpreadsheetApp.newDataValidation;
+  sh.getRange('B5:B').setDataValidation(dv().requireDate().setAllowInvalid(false).build());
+  sh.getRange('C5:C').setDataValidation(dv().requireValueInRange(ss.getRange("'" + CFG.TRAVEL_SHEET + "'!$B$5:$B$19"), true).build());
+  sh.getRange('D5:D').setDataValidation(dv().requireValueInList(TL.TYPES, true).build());
+  sh.getRange('F5:F').setDataValidation(dv().requireValueInRange(ss.getRange("'" + CFG.SETTINGS_SHEET + "'!$B$21:$B$40"), true).setAllowInvalid(true).build());
+  sh.getRange('K5:K').setDataValidation(dv().requireValueInRange(ss.getRange("'" + CFG.SETTINGS_SHEET + "'!$B$50:$B$59"), true).setAllowInvalid(true).build());
+
+  const widths = { 1: 20, 2: 92, 3: 150, 4: 90, 5: 200, 6: 140, 7: 70, 8: 110, 9: 120, 10: 80, 11: 80, 12: 220, 13: 70, 14: 20, 15: 150, 16: 70 };
+  Object.keys(widths).forEach(c => sh.setColumnWidth(Number(c), widths[c]));
+  return sh;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared write helpers (caller holds the lock)                        */
+/* ------------------------------------------------------------------ */
+
+function writeTx_(ss, tz, t) {
+  const C = CFG.COL;
+  const sh = ss.getSheetByName(CFG.TX_SHEET);
+  const row = readTx_(ss, tz).last + 1;
+  ensureRow_(sh, row);
+  if (t.amount < 0) allowNegativeAmounts_(sh);
+  sh.getRange(row, C.DATE).setValue(Utilities.parseDate(t.date, tz, 'yyyy-MM-dd'));
+  sh.getRange(row, C.CAT, 1, 4).setValues([[t.cat, t.item, t.amount, t.account]]);
+  sh.getRange(row, C.TRIP, 1, 2).setValues([[t.trip || '', t.notes || '']]);
+  SpreadsheetApp.flush();
+  const hi = sh.getRange(row, C.SWILE, 1, 2).getValues()[0];
+  const out = { row: row, date: t.date, cat: t.cat, item: t.item, amount: t.amount, account: t.account,
+    swile: num_(hi[0]), topup: num_(hi[1]), trip: t.trip || '', notes: t.notes || '' };
+  adjustForTx_(ss, tz, out, 1);
+  return out;
+}
+
+/** Reconverted cash is money back, so Transactions → Amount must accept negatives (not 0). */
+function allowNegativeAmounts_(sh) {
+  const r = sh.getRange(CFG.TX_FIRST_ROW, CFG.COL.AMOUNT, sh.getMaxRows() - CFG.TX_FIRST_ROW + 1, 1);
+  const cur = r.getCell(1, 1).getDataValidation();
+  if (cur && cur.getCriteriaType() === SpreadsheetApp.DataValidationCriteria.NUMBER_NOT_EQUAL_TO) return;
+  r.setDataValidation(SpreadsheetApp.newDataValidation().requireNumberNotEqualTo(0)
+    .setHelpText('Amount in € (negative = money back, e.g. reconverted trip cash)').setAllowInvalid(false).build());
+}
+
+function deleteTxRow_(ss, row, last) {
+  const C = CFG.COL;
+  const sh = ss.getSheetByName(CFG.TX_SHEET);
+  const gone = sh.getRange(row, C.CAT, 1, 6).getValues()[0];   // D cat, E item, F amount, G account, H swile, I top-up
+  if (row < last) {
+    const n = last - row;
+    const b = sh.getRange(row + 1, C.DATE, n, 1).getValues();
+    const dg = sh.getRange(row + 1, C.CAT, n, 4).getValues();
+    const jk = sh.getRange(row + 1, C.TRIP, n, 2).getValues();
+    sh.getRange(row, C.DATE, n, 1).setValues(b);
+    sh.getRange(row, C.CAT, n, 4).setValues(dg);
+    sh.getRange(row, C.TRIP, n, 2).setValues(jk);
+  }
+  sh.getRange(last, C.DATE).clearContent();
+  sh.getRange(last, C.CAT, 1, 4).clearContent();
+  sh.getRange(last, C.TRIP, 1, 2).clearContent();
+  SpreadsheetApp.flush();
+  adjustForTx_(ss, ss.getSpreadsheetTimeZone(),
+    { cat: String(gone[0]), amount: num_(gone[2]), account: String(gone[3]), swile: num_(gone[4]), topup: num_(gone[5]) }, -1);
+}
+
+function withLock_(fn) {
+  const lock = LockService.getDocumentLock();
+  lock.waitLock(20000);
+  try { return fn(); } finally { lock.releaseLock(); }
+}
+
+/** Runs fn once per client id – an entry re-sent after a lost connection is only written once. */
+function once_(cid, fn) {
+  const cache = CacheService.getScriptCache();
+  if (cid) { const seen = cache.get('cid_' + cid); if (seen) return JSON.parse(seen); }
+  const res = fn();
+  if (cid) cache.put('cid_' + cid, JSON.stringify(res), 21600);
+  return res;
+}
+
+function checkDate_(d) { if (!/^\d{4}-\d{2}-\d{2}$/.test(String(d))) throw new Error('Invalid date.'); }
+function round2_(v) { return Math.round(Number(v) * 100) / 100; }
+
+/* ------------------------------------------------------------------ */
+/* Account balances – kept in step with what the app logs              */
+/* ------------------------------------------------------------------ */
+/*
+ * Cash Flow → BALANCE CHECK holds each payment account's balance for the current month
+ * (Net Worth's € rows read it); MYR and other accounts live in Net Worth itself.
+ * Every entry the app writes or deletes moves the matching account by exactly what the sheet
+ * balance moves (and a transfer moves money between two accounts), so "Difference" never changes
+ * because of the app – if it was 0 it stays 0. Formula cells are never overwritten.
+ * The first change in a new month first copies the previous month's balances into its column.
+ */
+const BAL = { CHECK: 'BALANCE CHECK', HEAD: 'Item', END: 'Total physical', DIFF: 'Difference', NW: 'Net Worth' };
+
+/** A transaction written (dir 1) or deleted (dir −1): income adds to the account, the rest takes from it.
+ *  A Swile payment over the daily limit takes the top-up part from BP, as the sheet does. */
+function adjustForTx_(ss, tz, t, dir) {
+  const cat = readLists_(ss).cats.filter(c => c.name === t.cat)[0];
+  const s = (cat && cat.type === 'Income' ? 1 : -1) * dir;
+  if (t.account === 'Swile' && (t.swile || t.topup)) {
+    adjustBalance_(ss, tz, 'Swile', s * (t.swile || 0));
+    adjustBalance_(ss, tz, 'BP', s * (t.topup || 0));
+  } else {
+    adjustBalance_(ss, tz, t.account, s * t.amount);
+  }
+}
+
+/** Move any account: € payment accounts in Balance check, others (e.g. MYR) in Net Worth. */
+function moveAccount_(ss, tz, name, cur, delta) {
+  if (cur === 'EUR' && readLists_(ss).accounts.indexOf(name) >= 0) adjustBalance_(ss, tz, name, delta);
+  else adjustNetWorth_(ss, tz, name, cur, delta);
+}
+
+function adjustBalance_(ss, tz, account, delta) {
+  delta = round2_(delta);
+  if (!delta || !account) return;
+  const b = balanceBlock_(ss, tz);
+  if (!b) return;
+  const r = b.labels.indexOf(account);
+  const ci = currentCol_(b.keys, tz);
+  if (r < 0 || ci < 0) return;
+  if (carryForward_(b.sh, b.firstRow, b.labels.length, b.firstCol, ci)) netWorthCarry_(ss, tz);
+  bump_(b.sh.getRange(b.firstRow + r, b.firstCol + ci), delta);
+}
+
+function adjustNetWorth_(ss, tz, name, cur, delta) {
+  delta = round2_(delta);
+  if (!delta || !name) return;
+  const b = nwBlock_(ss, tz);
+  if (!b) return;
+  const ci = currentCol_(b.keys, tz);
+  if (ci < 0) return;
+  const base = name.replace(new RegExp('\\s*\\(' + cur + '\\)$'), '');
+  let inGroup = false, row = -1;
+  for (let i = 1; i < b.end; i++) {
+    const label = String(b.d[i][0]).trim();
+    if (!label) continue;
+    if (label === label.toUpperCase() && !b.d[i].slice(1).some(Boolean)) { inGroup = new RegExp('\\b' + cur + '\\b').test(label); continue; }
+    if (inGroup && label === base) { row = i; break; }
+  }
+  if (row < 0) return;
+  carryForward_(b.sh, b.row0 + 1, b.end - 1, b.col0, ci);
+  bump_(b.sh.getRange(b.row0 + row, b.col0 + ci), delta);
+}
+
+function bump_(cell, delta) {
+  if (cell.getFormula()) return;
+  cell.setValue(round2_(num_(cell.getValue()) + delta));
+}
+
+/** Rows of Cash Flow → BALANCE CHECK: one per account, months from column D. */
+function balanceBlock_(ss, tz) {
+  const sh = ss.getSheetByName(CFG.CASH_SHEET);
+  const n = Math.min(sh.getLastRow(), 150);
+  const lab = sh.getRange(1, 2, n, 1).getDisplayValues().map(r => String(r[0]).trim());
+  const top = lab.indexOf(BAL.CHECK);
+  if (top < 0) return null;
+  let head = -1;
+  for (let i = top + 1; i < Math.min(n, top + 6); i++) if (lab[i] === BAL.HEAD) { head = i; break; }
+  const end = head < 0 ? -1 : lab.indexOf(BAL.END, head);
+  if (end < 0) return null;
+  const diff = lab.indexOf(BAL.DIFF, end);
+  return { sh: sh, firstRow: head + 2, firstCol: 4, labels: lab.slice(head + 1, end),
+    keys: monthKeys_(sh.getRange(head + 1, 4, 1, 13), tz), diffRow: diff < 0 ? 0 : diff + 1 };
+}
+
+/** Net Worth tab: header row 4, labels in B, months in C..O; rows above SUMMARY hold the accounts. */
+function nwBlock_(ss, tz) {
+  const sh = ss.getSheetByName(BAL.NW);
+  if (!sh) return null;
+  const n = Math.min(sh.getLastRow(), 80) - 3;
+  if (n < 2) return null;
+  const d = sh.getRange(4, 2, n, 14).getDisplayValues();
+  const sum = d.findIndex(r => String(r[0]).trim() === 'SUMMARY');
+  return { sh: sh, d: d, row0: 4, col0: 3, keys: monthKeys_(sh.getRange(4, 3, 1, 13), tz), end: sum < 0 ? d.length : sum };
+}
+
+function netWorthCarry_(ss, tz) {
+  const b = nwBlock_(ss, tz);
+  if (!b) return;
+  const ci = currentCol_(b.keys, tz);
+  if (ci >= 0) carryForward_(b.sh, b.row0 + 1, b.end - 1, b.col0, ci);
+}
+
+/** Copy last month's figures into this month's empty input cells (never over formulas). True if any. */
+function carryForward_(sh, row0, nRows, col0, ci) {
+  if (ci <= 0 || nRows <= 0) return false;
+  const prev = sh.getRange(row0, col0 + ci - 1, nRows, 1).getValues();
+  const curR = sh.getRange(row0, col0 + ci, nRows, 1);
+  const cur = curR.getValues(), f = curR.getFormulas();
+  let changed = false;
+  for (let i = 0; i < nRows; i++) {
+    if (cur[i][0] === '' && !f[i][0] && typeof prev[i][0] === 'number') {
+      sh.getRange(row0 + i, col0 + ci).setValue(prev[i][0]);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function monthKeys_(range, tz) {
+  const v = range.getValues()[0], d = range.getDisplayValues()[0];
+  return v.map((x, i) => monthKey_(x, d[i], tz));
+}
+
+/** Column of this month (or the nearest month the sheet has). */
+function currentCol_(keys, tz) {
+  const k = Utilities.formatDate(new Date(), tz, 'yyyy-MM');
+  const i = keys.indexOf(k);
+  if (i >= 0) return i;
+  const valid = keys.map((x, j) => (x ? j : -1)).filter(j => j >= 0);
+  if (!valid.length) return -1;
+  return k < keys[valid[0]] ? valid[0] : valid[valid.length - 1];
+}
+
+/** For the app: this month's Balance check difference. */
+function readBalanceCheck_(ss, tz) {
+  const b = balanceBlock_(ss, tz);
+  if (!b || !b.diffRow) return null;
+  const ci = currentCol_(b.keys, tz);
+  if (ci < 0) return null;
+  const c = b.sh.getRange(b.diffRow, b.firstCol + ci);
+  const v = c.getValue();
+  return { key: b.keys[ci], diff: typeof v === 'number' ? v : 0, text: c.getDisplayValue() };
+}
+
+/** Remember light / dark / auto. */
+function setTheme(t) {
+  if (['auto', 'light', 'dark'].indexOf(t) < 0) t = 'auto';
+  PropertiesService.getUserProperties().setProperty('theme', t);
+  return t;
+}
+
+/** Shortcuts are stored in your private user properties (not in the sheet). */
+function saveShortcut(s) {
+  const list = getShortcuts_();
+  const clean = {
+    id: s.id || Utilities.getUuid(),
+    item: String(s.item || '').trim(),
+    cat: String(s.cat || ''),
+    amount: Math.round(Number(s.amount) * 100) / 100,
+    account: String(s.account || ''),
+    trip: String(s.trip || ''),
+  };
+  if (!clean.item || !clean.cat || !(clean.amount > 0) || !clean.account) throw new Error('Shortcut is incomplete.');
+  const out = list.filter(x => x.id !== clean.id &&
+    !(x.item === clean.item && x.cat === clean.cat && x.account === clean.account && x.amount === clean.amount));
+  out.push(clean);
+  PropertiesService.getUserProperties().setProperty('shortcuts', JSON.stringify(out.slice(-12)));
+  return out.slice(-12);
+}
+
+function deleteShortcut(id) {
+  const out = getShortcuts_().filter(x => x.id !== id);
+  PropertiesService.getUserProperties().setProperty('shortcuts', JSON.stringify(out));
+  return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* Readers                                                             */
+/* ------------------------------------------------------------------ */
+
+function readLists_(ss) {
+  const st = ss.getSheetByName(CFG.SETTINGS_SHEET);
+  const cats = st.getRange(CFG.CAT_RANGE).getValues()
+    .filter(r => String(r[0]).trim())
+    .map(r => ({ name: String(r[0]).trim(), type: String(r[1]).trim(), group: String(r[2]).trim(), budget: num_(r[3]) }));
+  const names = cats.map(c => c.name);
+  const accounts = st.getRange(CFG.ACCOUNT_RANGE).getValues()
+    .map(r => String(r[0]).trim()).filter(String);
+  const swileLimit = num_(st.getRange(CFG.SWILE_LIMIT_CELL).getValue()) || 25;
+  const recurring = ss.getSheetByName(CFG.RECURRING_SHEET).getRange(CFG.RECURRING_CAT_RANGE).getValues()
+    .map(r => String(r[0]).trim()).filter(c => c && names.indexOf(c) >= 0);
+  const tripNames = ss.getSheetByName(CFG.TRAVEL_SHEET).getRange(CFG.TRIP_RANGE).getValues()
+    .map(r => String(r[0]).trim()).filter(String);
+  return { cats: cats, accounts: accounts, swileLimit: swileLimit, recurring: unique_(recurring), tripNames: tripNames };
+}
+
+function readTx_(ss, tz) {
+  const sh = ss.getSheetByName(CFG.TX_SHEET);
+  const first = CFG.TX_FIRST_ROW;
+  const n = Math.max(sh.getMaxRows() - first + 1, 1);
+  const v = sh.getRange(first, CFG.COL.DATE, n, 10).getValues(); // B..K
+  const rows = [];
+  let last = first - 1;
+  for (let i = 0; i < v.length; i++) {
+    const r = v[i];
+    // B date, C month, D cat, E item, F amount, G account, H swile, I topup, J trip, K notes
+    const used = r[0] !== '' || r[2] !== '' || r[3] !== '' || r[4] !== '' || r[5] !== '';
+    if (!used) continue;
+    last = first + i;
+    rows.push({
+      row: first + i, date: toIso_(r[0], tz), cat: String(r[2]), item: String(r[3]),
+      amount: num_(r[4]), account: String(r[5]), swile: num_(r[6]), topup: num_(r[7]),
+      trip: String(r[8]), notes: String(r[9]),
+    });
+  }
+  return { rows: rows, last: last };
+}
+
+function readCash_(ss, tz) {
+  const v = ss.getSheetByName(CFG.CASH_SHEET).getRange(CFG.CASH_RANGE).getValues();
+  const hdr = v[CFG.CASH_HEADER_ROW - 1];
+  const months = [];
+  for (let c = CFG.CASH_FIRST_MONTH_IDX; c <= CFG.CASH_LAST_MONTH_IDX; c++) {
+    const d = hdr[c];
+    if (d instanceof Date) {
+      months.push({ key: Utilities.formatDate(d, tz, 'yyyy-MM'), label: Utilities.formatDate(d, tz, 'MMM yy'), col: c });
+    }
+  }
+  const idx = {};
+  v.forEach((r, i) => { const k = String(r[0]).trim(); if (k && !(k in idx)) idx[k] = i; });
+  const series = label => months.map(m => (idx[label] == null ? 0 : num_(v[idx[label]][m.col])));
+  const budgetOf = label => (idx[label] == null ? 0 : num_(v[idx[label]][CFG.CASH_BUDGET_IDX]));
+  const section = (start, end) => {
+    const a = idx[start], b = idx[end], out = [];
+    if (a == null || b == null) return out;
+    for (let i = a + 1; i < b; i++) {
+      const name = String(v[i][0]).trim();
+      if (!name) continue;
+      out.push({ name: name, group: String(v[i][1]).trim(), budget: num_(v[i][CFG.CASH_BUDGET_IDX]),
+        vals: months.map(m => num_(v[i][m.col])) });
+    }
+    return out;
+  };
+  return {
+    months: months.map(m => ({ key: m.key, label: m.label })),
+    income: section('INCOME', 'TOTAL INCOME'),
+    expenses: section('EXPENSES', 'TOTAL EXPENSE'),
+    savings: section('SAVINGS', 'TOTAL SAVING'),
+    totals: {
+      income: series('TOTAL INCOME'), expense: series('TOTAL EXPENSE'), saving: series('TOTAL SAVING'),
+      start: series('START BALANCE'), end: series('END BALANCE'),
+    },
+    budget: { income: budgetOf('TOTAL INCOME'), expense: budgetOf('TOTAL EXPENSE'), saving: budgetOf('TOTAL SAVING') },
+    check: {
+      needs: [series('Needs - actual'), series('Needs - target')],
+      wants: [series('Wants - actual'), series('Wants - target')],
+      savings: [series('Savings - actual'), series('Savings - target')],
+    },
+  };
+}
+
+function readTrips_(ss, tz) {
+  return ss.getSheetByName(CFG.TRAVEL_SHEET).getRange(CFG.TRIP_RANGE).getValues()
+    .filter(r => String(r[0]).trim())
+    .map(r => {
+      const d = parseTripDates_(r[1], tz);
+      return {
+        name: String(r[0]).trim(),
+        dates: r[1] instanceof Date ? Utilities.formatDate(r[1], tz, 'dd/MM/yyyy') : String(r[1]),
+        notes: String(r[2]), budget: num_(r[3]), spent: num_(r[4]), remaining: num_(r[5]), pct: num_(r[6]),
+        start: d.start, end: d.end,
+      };
+    });
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
+
+/** Make sure the target row exists and carries the Swile formulas + validation. */
+function ensureRow_(sh, row) {
+  if (row > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 100);
+  const C = CFG.COL;
+  if (row > CFG.TX_FIRST_ROW && !sh.getRange(row, C.SWILE).getFormula()) {
+    const src = sh.getRange(row - 1, C.DATE, 1, 10);
+    const dst = sh.getRange(row, C.DATE, 1, 10);
+    src.copyTo(dst, SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+    src.copyTo(dst, SpreadsheetApp.CopyPasteType.PASTE_DATA_VALIDATION, false);
+    sh.getRange(row - 1, C.SWILE, 1, 2).copyTo(sh.getRange(row, C.SWILE, 1, 2));
+  }
+}
+
+function getShortcuts_() {
+  try { return JSON.parse(PropertiesService.getUserProperties().getProperty('shortcuts') || '[]'); }
+  catch (e) { return []; }
+}
+
+/** "16/12 - 24/12/2026" → { start:'2026-12-16', end:'2026-12-24' } */
+function parseTripDates_(raw, tz) {
+  if (raw instanceof Date) { const d = Utilities.formatDate(raw, tz, 'yyyy-MM-dd'); return { start: d, end: d }; }
+  const m = String(raw).match(/(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\s*(?:-|–|—|to)\s*(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?/i);
+  if (!m) return { start: '', end: '' };
+  const yr = y => (y ? (y.length === 2 ? 2000 + Number(y) : Number(y)) : null);
+  const sd = +m[1], sm = +m[2], ed = +m[4], em = +m[5];
+  const ey = yr(m[6]) || yr(m[3]) || new Date().getFullYear();
+  const sy = yr(m[3]) || (sm > em ? ey - 1 : ey);
+  const iso = (y, mo, d) => y + '-' + ('0' + mo).slice(-2) + '-' + ('0' + d).slice(-2);
+  return { start: iso(sy, sm, sd), end: iso(ey, em, ed) };
+}
+
+function toIso_(v, tz) {
+  if (v instanceof Date) return Utilities.formatDate(v, tz, 'yyyy-MM-dd');
+  const m = String(v).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  return m ? m[3] + '-' + ('0' + m[2]).slice(-2) + '-' + ('0' + m[1]).slice(-2) : '';
+}
+
+function num_(v) {
+  if (typeof v === 'number') return v;
+  const n = parseFloat(String(v).replace(/[^\d.\-]/g, ''));
+  return isNaN(n) ? 0 : n;
+}
+
+function unique_(a) { return a.filter((x, i) => a.indexOf(x) === i); }

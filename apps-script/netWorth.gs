@@ -1,14 +1,8 @@
 /**
- * Accounts panel in the app: month-end balances from the "Net Worth" tab, plus the Recurring tab's
- * posted amounts, so the app can keep each account up to date between month-ends:
- *     live balance = latest Net Worth figure + transactions, transfers and recurring items after it.
- *
- * Install (once):
- *   1. Paste this file into the planner's Apps Script project as a script file "netWorth".
- *   2. In getData(), add one property to the object it returns:
- *          netWorth: getNetWorth_(),
- *   3. Deploy → Manage deployments → edit the web app → Version: New version → Deploy
- *      (the URL stays the same, so the phone needs no change).
+ * Accounts panel in the app: the latest column of the "Net Worth" tab (its € rows come from
+ * Cash Flow → BALANCE CHECK, which Code.gs keeps in step with every entry the app saves), this
+ * month's Balance check Difference, and the Recurring tab's items (to spot the monthly transfer).
+ * Script file "netWorth" next to Code.gs, whose getData() sends getNetWorth_().
  *
  * "Latest" = the last month column where "Net Worth (RM)" has a value, so every figure
  * comes from the same month. Display text is sent as the sheet formats it (€, RM, g).
@@ -32,7 +26,7 @@ function getNetWorth_() {
   const out = {
     asOf: d[0][c], asOfKey: monthKey_(v[0][c], d[0][c], tz),
     rate: rateRow >= 0 && typeof v[rateRow][c] === 'number' ? v[rateRow][c] : null,
-    groups: [], summary: [], recurring: readRecurringFlows_(ss, tz),
+    groups: [], summary: [], recurring: readRecurringFlows_(ss, tz), check: readBalanceCheck_(ss, tz),
   };
   let g = null;
   for (let r = 1; r < n; r++) {

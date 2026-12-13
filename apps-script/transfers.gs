@@ -1,27 +1,24 @@
 /**
  * Transfers between your own accounts – "Transfers" tab, created on first use.
+ * Script file "transfers" next to Code.gs (which lists the actions and sends the rows in getData).
  *
- * Install (once):
- *   1. Paste this file into the planner's Apps Script project as a new script file "transfers".
- *   2. In Code.gs:
- *        ACTIONS – add:   addTransfer: addTransfer,
- *                         deleteTransfer: deleteTransfer,
- *        getData – add:   transfers: readTransfers_(ss, tz).rows,
- *   3. Deploy → Manage deployments → edit the web app → Version: New version → Deploy.
- *
- * A transfer only moves money between your accounts, so by default it is logged here and nowhere
- * else: Cash Flow is unchanged (the monthly Wise → MYR transfer already comes from Recurring).
- * With p.saving = true – an extra one-off € → MYR transfer – it is also posted to Transactions as
- * "Transfer to MYR" (Saving), linked by ref, so deleting the transfer removes that line too.
+ * Each transfer moves the two accounts' balances (Balance check / Net Worth, see Code.gs). Modes:
+ *   none     between accounts of one currency – Cash Flow unchanged, Difference unchanged.
+ *   monthly  the Recurring "Transfer to MYR": fills that item's cell for the month in Recurring
+ *            (if still empty), so Cash Flow counts the saving while the € leaves the account.
+ *   saving   an extra one-off € → MYR: also posted to Transactions as "Transfer to MYR" (Saving),
+ *            linked by ref, so deleting the transfer removes that line too.
+ * Money leaving € accounts for another currency must be monthly or saving, or Difference would drift.
  */
 const TR = {
   SHEET: 'Transfers',
   FIRST_ROW: 5,
   SAVING_CAT: 'Transfer to MYR',
+  MONTHLY_TAG: 'Monthly transfer (Recurring)',          // start of Notes for a monthly transfer
   COL: { DATE: 2, FROM: 3, TO: 4, AMT: 5, CUR: 6, REC: 7, RCUR: 8, NOTES: 9, REF: 10 },   // B..J
 };
 
-/** p = { cid, date, from, to, amount, cur, received?, rcur?, notes?, saving? } */
+/** p = { cid, date, from, to, amount, cur, received?, rcur (To's currency), notes?, mode: none|monthly|saving } */
 function addTransfer(p) {
   const ss = SpreadsheetApp.getActive();
   const tz = ss.getSpreadsheetTimeZone();
@@ -32,8 +29,11 @@ function addTransfer(p) {
   const rcur = String(p.rcur || cur).trim().toUpperCase();
   const amt = round2_(p.amount);
   const rec = round2_(p.received || 0);
-  const notes = String(p.notes || '').trim();
-  const saving = !!p.saving;
+  const mode = p.mode === 'monthly' || p.mode === 'saving' ? p.mode : p.saving ? 'saving' : 'none';
+  const saving = mode === 'saving';
+  let notes = String(p.notes || '').trim();
+  if (mode === 'monthly' && notes.indexOf(TR.MONTHLY_TAG) !== 0) notes = TR.MONTHLY_TAG + (notes ? ' · ' + notes : '');
+  const recv = rec || (rcur === cur ? amt : 0);
 
   checkDate_(p.date);
   if (!from || !to) throw new Error('Pick both accounts.');
@@ -41,8 +41,11 @@ function addTransfer(p) {
   if (!(amt > 0)) throw new Error('Enter the amount.');
   if (!/^[A-Z]{3}$/.test(cur) || !/^[A-Z]{3}$/.test(rcur)) throw new Error('Currency must be a 3-letter code.');
   if (rec < 0) throw new Error('The received amount cannot be negative.');
-  if (saving) {
-    if (cur !== 'EUR' || L.accounts.indexOf(from) < 0) throw new Error('Only a € transfer from a payment account can count as a saving.');
+  if (rcur !== cur && !(rec > 0)) throw new Error('Enter the amount received.');
+  const leavesEur = cur === 'EUR' && rcur !== 'EUR' && L.accounts.indexOf(from) >= 0;
+  if (leavesEur && mode === 'none') throw new Error('Choose Monthly or Extra saving, so Cash Flow records the money leaving.');
+  if (mode !== 'none') {
+    if (!leavesEur) throw new Error('Only a € transfer from a payment account to another currency can be Monthly or a saving.');
     if (!L.cats.some(c => c.name === TR.SAVING_CAT)) throw new Error('Category "' + TR.SAVING_CAT + '" is missing in Settings.');
   }
 
@@ -56,12 +59,16 @@ function addTransfer(p) {
     sh.getRange(row, C.FROM, 1, 8).setValues([[from, to, amt, cur, rec || '', rec ? rcur : '', notes, ref]]);
 
     let tx = null;
-    if (saving) {
+    if (saving) {      // writeTx_ also takes the € from the account's balance
       tx = writeTx_(ss, tz, {
         date: p.date, cat: TR.SAVING_CAT, account: from, trip: '', item: 'Transfer → ' + to, amount: amt,
         notes: 'Transfer' + (rec ? ' · received ' + rec.toFixed(2) + ' ' + rcur : '') + ' · ref ' + ref,
       });
+    } else {
+      if (mode === 'monthly') postRecurringTransfer_(ss, tz, from, p.date.slice(0, 7), amt, 1);
+      moveAccount_(ss, tz, from, cur, -amt);
     }
+    moveAccount_(ss, tz, to, rcur, recv);
     SpreadsheetApp.flush();
     return { entry: { row: row, date: p.date, from: from, to: to, amount: amt, cur: cur, received: rec,
       rcur: rec ? rcur : '', notes: notes, ref: ref }, tx: tx };
@@ -78,11 +85,18 @@ function deleteTransfer(row, expect) {
     if (!cur || (expect && (cur.from !== expect.from || Math.abs(cur.amount - Number(expect.amount)) > 0.001))) {
       throw new Error('That row changed in the sheet – refresh and try again.');
     }
+    let linked = null;
     if (cur.ref) {
       const tx = readTx_(ss, tz);
-      const linked = tx.rows.filter(r => /^Transfer\b/.test(r.notes) && r.notes.indexOf('ref ' + cur.ref) >= 0)[0];
-      if (linked) deleteTxRow_(ss, linked.row, tx.last);
+      linked = tx.rows.filter(r => /^Transfer\b/.test(r.notes) && r.notes.indexOf('ref ' + cur.ref) >= 0)[0];
+      if (linked) deleteTxRow_(ss, linked.row, tx.last);    // gives the € back to the account
     }
+    if (!linked) {
+      if (cur.notes.indexOf(TR.MONTHLY_TAG) === 0) postRecurringTransfer_(ss, tz, cur.from, cur.date.slice(0, 7), cur.amount, -1);
+      moveAccount_(ss, tz, cur.from, cur.cur, cur.amount);
+    }
+    const toCur = cur.rcur || cur.cur;
+    moveAccount_(ss, tz, cur.to, toCur, -(cur.received || (toCur === cur.cur ? cur.amount : 0)));
     const sh = ensureTransfers_(ss);
     const C = TR.COL;
     const last = t.last;
@@ -94,6 +108,29 @@ function deleteTransfer(row, expect) {
     SpreadsheetApp.flush();
     return true;
   });
+}
+
+/** The Recurring "Transfer to MYR" row paid from this account: fill (dir 1, only if empty) or
+ *  clear (dir −1, only if it still holds this amount) its cell for the month. */
+function postRecurringTransfer_(ss, tz, from, key, amount, dir) {
+  const sh = ss.getSheetByName(CFG.RECURRING_SHEET);
+  if (!sh) return false;
+  const rng = sh.getRange('B5:T40');                     // row 5 = header; B item, C category, D account, G.. months
+  const v = rng.getValues(), d = rng.getDisplayValues();
+  let k = -1;
+  for (let j = 5; j < v[0].length; j++) if (monthKey_(v[0][j], d[0][j], tz) === key) { k = j; break; }
+  if (k < 0) return false;
+  for (let r = 1; r < v.length; r++) {
+    if (/^Total/i.test(String(d[r][0]).trim())) break;
+    if (String(d[r][1]).trim() !== TR.SAVING_CAT || String(d[r][2]).trim() !== from) continue;
+    const cell = sh.getRange(5 + r, 2 + k);
+    if (cell.getFormula()) return false;
+    const cur = v[r][k];
+    if (dir > 0) { if (cur === '' || cur === 0) { cell.setValue(amount); return true; } return false; }
+    if (typeof cur === 'number' && Math.abs(cur - amount) < 0.005) { cell.clearContent(); return true; }
+    return false;
+  }
+  return false;
 }
 
 function readTransfers_(ss, tz) {
