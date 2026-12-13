@@ -1413,8 +1413,12 @@ window.addEventListener('popstate', e => {
   if (st.m !== 'setup' && CONF) $('setup').classList.add('hidden');
   if (st.v !== S.view || (st.v === 'trips' && (st.t || null) !== S.trip)) go(st.v, st.t);
 });
-if (history.state && history.state.d > 0) { pendingNav = {v: 'add', t: null, d: 0}; history.go(-history.state.d); }  // reloaded mid-stack
-else if (!history.state) history.replaceState({v: 'add', t: null, d: -1}, '');
+// After a reload the phone keeps this page's history entry: reopen the screen it names.
+// A sheet, Settings or an edit can't survive a reload, so step back to the screen beneath it.
+const st0 = history.state;
+if (!st0) history.replaceState({v: 'add', t: null, d: -1}, '');
+else if (st0.m) history.back();
+else if (st0.d > 0) go(st0.v, st0.t);
 /* Like Instagram: the first back on Add refreshes and opens a 5 s window; a second back inside it
    lands below the guard (the first entry), so the phone closes the app. When the window ends, or on
    any tap, the guard is pushed back. Chrome's back can skip entries pushed without a user gesture,
