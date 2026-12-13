@@ -847,9 +847,14 @@ function acctKey(name, cur) {
  * recurring items posted in the Recurring tab, and transfers. A transaction made by a transfer
  * (saving "Transfer to MYR" with a ref) is skipped: the transfer already moves that money.
  */
+const keyLabel = k => MON[+k.slice(5, 7) - 1] + ' ' + k.slice(2, 4);
 function liveBalances() {
   const nw = S.data.netWorth; if (!nw) return null;
-  const base = nw.asOfKey || monthKeyOf(nw.asOf); if (!base) return null;
+  const col = nw.asOfKey || monthKeyOf(nw.asOf); if (!col) return null;
+  // A month's balances can't be from after it ended: in December, a "Dec 26" column still holds
+  // end-of-November figures, so December's entries must count. Cap at the last finished month.
+  const now = new Date(), done = isoOf(new Date(now.getFullYear(), now.getMonth() - 1, 1)).slice(0, 7);
+  const base = col < done ? col : done;
   const type = {}; S.data.lists.cats.forEach(c => type[c.name] = c.type);
   const eurO = nw.summary.find(x => /EUR/.test(x.name)), rmO = nw.summary.find(x => /RM/.test(x.name));
   const rate = nw.rate || (eurO && rmO && eurO.value ? rmO.value / eurO.value : 0);
@@ -869,14 +874,14 @@ function liveBalances() {
     if (!isMonthlyTr(x)) add(x.from, -x.amount);   // monthly: Recurring already took the €
     add(x.to, x.received || (toCur === x.cur ? x.amount : x.cur === 'EUR' && toCur === 'MYR' && rate ? r2(x.amount * rate) : 0));
   });
-  return {delta, n, rate, eurO, rmO, recurring: !!nw.recurring};
+  return {delta, n, rate, eurO, rmO, base, recurring: !!nw.recurring};
 }
 
 function accountsCard() {
   const nw = S.data.netWorth && S.data.netWorth.groups && S.data.netWorth.groups.length ? S.data.netWorth : null, trs = S.data.transfers;
   if (!nw && !trs) return '';
   const live = nw && liveBalances();
-  let h = `<div class="card acct"><div class="sec"><div>Accounts${nw ? ` <span class="tiny">· ${live ? 'live from ' : ''}${esc(nw.asOf)}</span>` : ''}</div>
+  let h = `<div class="card acct"><div class="sec"><div>Accounts${nw ? ` <span class="tiny">· ${live ? 'live from end ' + keyLabel(live.base) : esc(nw.asOf)}</span>` : ''}</div>
     ${trs ? '<button class="linkbtn" data-sheet="transfer" style="padding:0">Transfer</button>' : ''}</div>`;
   if (nw) {
     let dEur = 0, dMyr = 0;
@@ -895,7 +900,7 @@ function accountsCard() {
     const kv = r => {
       const open = S.accOpen === r.k && r.d;
       return `<div class="kv" ${r.d ? `data-acc="${esc(r.k)}" style="cursor:pointer"` : ''}><span>${esc(r.x.name)}</span><span class="num">${esc(r.text)}</span></div>`
-        + (open ? `<div class="hint" style="margin:0 0 6px">${esc(nw.asOf)}: ${esc(r.x.text)} · since then ${r.d > 0 ? '+' : '−'}${fmtAny(Math.abs(r.d), groupCur(nw.groups.find(g => g.items.includes(r.x))))} (${live.n[r.k]} entr${live.n[r.k] > 1 ? 'ies' : 'y'})</div>` : '');
+        + (open ? `<div class="hint" style="margin:0 0 6px">End ${keyLabel(live.base)}: ${esc(r.x.text)} · since then ${r.d > 0 ? '+' : '−'}${fmtAny(Math.abs(r.d), groupCur(nw.groups.find(g => g.items.includes(r.x))))} (${live.n[r.k]} entr${live.n[r.k] > 1 ? 'ies' : 'y'})</div>` : '');
     };
     const [first, ...rest] = nw.groups, f = rowsOf(first);
     h += f.rows.map(kv).join('') + (first.total ? `<div class="kv tot"><span>${esc(first.total.name)}</span><span class="num">${esc(f.total)}</span></div>` : '');
