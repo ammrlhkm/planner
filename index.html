@@ -1141,7 +1141,8 @@ function go(view, trip) {
 }
 /* ---- history: the phone's back gesture returns to the previous screen ----
    Each entry: {v: view, t: trip, d: depth, m: 'sheet' | 'setup'}. Add is the root (d 0);
-   Month / Trips sit at d 1 (tabs replace each other); a trip, sheet or Settings goes on top. */
+   Month / Trips sit at d 1 (tabs replace each other); a trip, sheet or Settings goes on top.
+   Below the root sits an exit guard (d -1): backing onto it only shows "again to exit". */
 const H = () => history.state || {v: 'add', t: null, d: 0};
 let pendingNav = null;
 function navigate(view, trip) {
@@ -1157,12 +1158,18 @@ function navigate(view, trip) {
 window.addEventListener('popstate', e => {
   let st = e.state || {v: 'add', t: null, d: 0};
   if (pendingNav) { st = pendingNav; pendingNav = null; history.replaceState(st, ''); }
+  if (st.d === -1) { if (S.view !== 'add') go('add'); return toast('Swipe back again to exit', [], {ms: 2000}); }
   if (st.m !== 'sheet' && S.sh) hideSheet();
   if (st.m !== 'setup' && CONF) $('setup').classList.add('hidden');
   if (st.v !== S.view || (st.v === 'trips' && (st.t || null) !== S.trip)) go(st.v, st.t);
 });
 if (history.state && history.state.d > 0) { pendingNav = {v: 'add', t: null, d: 0}; history.go(-history.state.d); }  // reloaded mid-stack
-else history.replaceState({v: 'add', t: null, d: 0}, '');
+else if (!history.state) history.replaceState({v: 'add', t: null, d: -1}, '');
+// Re-arm the guard on the next tap. Chrome's back skips entries pushed without a user gesture,
+// so this must happen inside one; capture phase runs it before any button's own handler.
+const armExit = () => { if (H().d === -1) history.pushState({v: 'add', t: null, d: 0}, ''); };
+document.addEventListener('click', armExit, true);
+document.addEventListener('touchend', armExit, {capture: true, passive: true});
 
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => navigate(b.dataset.view));
 $('backBtn').onclick = () => H().d > 0 ? history.back() : navigate('trips');
