@@ -1493,6 +1493,14 @@ $('nextM').onclick = () => { if (S.monthIdx < S.data.cash.months.length - 1) { S
   }, {passive: true});
 })();
 
+/** After a delete: a Restore button saves the entry again (balances move again with it). */
+function restoreToast(msg, resend) {
+  toast(msg, [{label: 'Restore', fn: async () => {
+    try { const out = await resend(); toast(out && out.queued ? 'Restored on this phone · syncs when online' : 'Restored ✓'); if (out && out.queued) renderAll(); await refresh(true); }
+    catch (err) { fail(err); }
+  }}], {ms: 8000});
+}
+
 // shared list interactions (month + trips)
 async function listClick(e) {
   const rerender = () => S.view === 'month' ? renderMonth() : renderTrips();
@@ -1507,7 +1515,13 @@ async function listClick(e) {
     return; }
   const dtr = e.target.closest('[data-deltr]');
   if (dtr) { const x = (S.data.transfers || []).find(r => r.row === +dtr.dataset.deltr);
-    try { await run('deleteTransfer', x.row, {from: x.from, amount: x.amount}); S.open = S.confirm = null; toast('Transfer deleted'); await refresh(true); } catch (err) { fail(err); } return; }
+    const saving = !!x.ref && S.data.tx.some(t => /^Transfer\b/.test(t.notes || '') && (t.notes || '').indexOf('ref ' + x.ref) >= 0);
+    const toCur = (transferAccounts().find(a => a.name === x.to) || {}).cur || x.rcur || x.cur;
+    const again = {date: x.date, from: x.from, to: x.to, amount: x.amount, cur: x.cur, received: x.received || 0, rcur: toCur,
+      notes: x.notes || '', mode: saving ? 'saving' : isMonthlyTr(x) ? 'monthly' : 'none', saving};
+    try { await run('deleteTransfer', x.row, {from: x.from, amount: x.amount}); S.open = S.confirm = null;
+      restoreToast('Transfer deleted · balances put back', () => send('addTransfer', again, {transfer: Object.assign({row: null, ref: ''}, again)}));
+      await refresh(true); } catch (err) { fail(err); } return; }
   const nwb = e.target.closest('[data-nw]');
   if (nwb) { S.nwOpen[nwb.dataset.nw] = !S.nwOpen[nwb.dataset.nw]; return renderMonth(); }
   const fc = e.target.closest('[data-fcat]');
@@ -1519,10 +1533,16 @@ async function listClick(e) {
   const dup = e.target.closest('[data-dup]'); if (dup) { const t = S.data.tx.find(x => x.row === +dup.dataset.dup); if (t) { fillFrom(t); navigate('add'); } return; }
   const dt = e.target.closest('[data-deltx]');
   if (dt) { const t = S.data.tx.find(x => x.row === +dt.dataset.deltx);
-    try { await run('deleteTx', t.row, {item: t.item, amount: t.amount}); S.open = S.confirm = null; toast('Deleted ' + esc(t.item)); await refresh(true); } catch (err) { fail(err); } return; }
+    const again = {date: t.date, cat: t.cat, item: t.item, amount: t.amount, account: t.account, trip: t.trip || '', notes: t.notes || ''};
+    try { await run('deleteTx', t.row, {item: t.item, amount: t.amount}); S.open = S.confirm = null;
+      restoreToast(`Deleted ${esc(t.item)} · ${fmt(t.amount)} back to ${esc(t.account)}`, () => send('addTx', again, localTx(again)));
+      await refresh(true); } catch (err) { fail(err); } return; }
   const dl = e.target.closest('[data-deltl]');
   if (dl) { const t = S.data.tripLog.find(x => x.row === +dl.dataset.deltl);
-    try { await run('deleteTripEntry', t.row, {item: t.item, amount: t.amount}); S.open = S.confirm = null; toast('Deleted'); await refresh(true); } catch (err) { fail(err); } return; }
+    const again = {date: t.date, trip: t.trip, type: t.type, cur: t.cur, amount: t.amount, eur: t.eur || 0, account: t.account || '', item: t.item, cat: t.cat || '', notes: t.notes || ''};
+    try { await run('deleteTripEntry', t.row, {item: t.item, amount: t.amount}); S.open = S.confirm = null;
+      restoreToast('Deleted ' + esc(t.item), () => send('addTripEntry', again, {entry: Object.assign({row: null, ref: ''}, again)}));
+      await refresh(true); } catch (err) { fail(err); } return; }
   const sh = e.target.closest('[data-sheet]'); if (sh && !sh.disabled) return openSheet(sh.dataset.sheet, sh.dataset.cur);
   const ot = e.target.closest('[data-opentrip]'); if (ot) return navigate('trips', ot.dataset.opentrip);
   const op = e.target.closest('[data-open]');
