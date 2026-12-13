@@ -1158,16 +1158,32 @@ function navigate(view, trip) {
 window.addEventListener('popstate', e => {
   let st = e.state || {v: 'add', t: null, d: 0};
   if (pendingNav) { st = pendingNav; pendingNav = null; history.replaceState(st, ''); }
-  if (st.d === -1) { if (S.view !== 'add') go('add'); return toast('Swipe back again to exit', [], {ms: 2000}); }
+  if (st.d === -1) return exitPrompt();
   if (st.m !== 'sheet' && S.sh) hideSheet();
   if (st.m !== 'setup' && CONF) $('setup').classList.add('hidden');
   if (st.v !== S.view || (st.v === 'trips' && (st.t || null) !== S.trip)) go(st.v, st.t);
 });
 if (history.state && history.state.d > 0) { pendingNav = {v: 'add', t: null, d: 0}; history.go(-history.state.d); }  // reloaded mid-stack
 else if (!history.state) history.replaceState({v: 'add', t: null, d: -1}, '');
-// Re-arm the guard on the next tap. Chrome's back skips entries pushed without a user gesture,
-// so this must happen inside one; capture phase runs it before any button's own handler.
-const armExit = () => { if (H().d === -1) history.pushState({v: 'add', t: null, d: 0}, ''); };
+/* Like Instagram: the first back on Add refreshes and opens a 5 s window; a second back inside it
+   lands below the guard (the first entry), so the phone closes the app. When the window ends, or on
+   any tap, the guard is pushed back. Chrome's back can skip entries pushed without a user gesture,
+   so the tap re-arm (capture phase, before any button's own handler) is the dependable one. */
+const EXIT_MS = 5000;
+let exitTimer = null;
+function exitPrompt() {
+  if (S.view !== 'add') go('add');
+  window.scrollTo({top: 0, behavior: 'smooth'});
+  toast('Swipe back again to exit', [], {ms: EXIT_MS});
+  if (CONF) refresh(true);
+  clearTimeout(exitTimer); exitTimer = setTimeout(armExit, EXIT_MS);
+}
+function armExit() {
+  clearTimeout(exitTimer); exitTimer = null;
+  if (H().d !== -1) return;
+  history.pushState({v: 'add', t: null, d: 0}, '');
+  if ($('toast').querySelector('.msg').textContent === 'Swipe back again to exit') hideToast();
+}
 document.addEventListener('click', armExit, true);
 document.addEventListener('touchend', armExit, {capture: true, passive: true});
 
