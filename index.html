@@ -475,7 +475,7 @@ applyTheme(document.documentElement.dataset.theme || 'auto', false);
    state & data
    ====================================================================== */
 const S = {
-  data: null, view: 'add', monthIdx: 0, catF: null, search: null, nwOpen: {}, editSc: false, busy: false, offline: false,
+  data: null, view: 'add', monthIdx: 0, catF: null, search: null, nwOpen: {}, nwMore: false, editSc: false, busy: false, offline: false,
   open: null, confirm: null, showAllTx: false, showZero: false, trip: null, f: null, sh: null,
 };
 
@@ -485,6 +485,7 @@ function setData(d) {
   store.get('queue', []).forEach(q => {
     if (q.local && q.local.tx) d.tx.push(Object.assign({}, q.local.tx, {pending: q.p.cid}));
     if (q.local && q.local.entry) d.tripLog.push(Object.assign({}, q.local.entry, {pending: q.p.cid}));
+    if (q.local && q.local.transfer) (d.transfers = d.transfers || []).push(Object.assign({}, q.local.transfer, {pending: q.p.cid}));
   });
   if (!S.f) { resetForm(); pickDefaultMonth(); }
   renderAll(); renderOffline();
@@ -536,6 +537,7 @@ async function send(action, p, local) {
     const q = store.get('queue', []); q.push({action, p, local}); store.set('queue', q);
     if (local.tx) S.data.tx.push(Object.assign({}, local.tx, {pending: p.cid}));
     if (local.entry) S.data.tripLog.push(Object.assign({}, local.entry, {pending: p.cid}));
+    if (local.transfer) (S.data.transfers = S.data.transfers || []).push(Object.assign({}, local.transfer, {pending: p.cid}));
     S.offline = true; renderOffline();
     return {queued: true};
   }
@@ -545,6 +547,7 @@ function unqueue(cid) {
   store.set('queue', store.get('queue', []).filter(q => q.p.cid !== cid));
   S.data.tx = S.data.tx.filter(t => t.pending !== cid);
   S.data.tripLog = S.data.tripLog.filter(t => t.pending !== cid);
+  if (S.data.transfers) S.data.transfers = S.data.transfers.filter(t => t.pending !== cid);
   renderOffline(); renderAll();
 }
 
@@ -573,7 +576,7 @@ function usage(days) {
 function lastUse(pred) { for (let i = S.data.tx.length - 1; i >= 0; i--) if (pred(S.data.tx[i])) return S.data.tx[i]; return null; }
 const tripByName = n => S.data.trips.find(t => t.name === n);
 function activeTrip(iso) { const t = S.data.trips.find(t => t.start && t.end && iso >= t.start && iso <= t.end); return t ? t.name : ''; }
-const isLinked = t => /Trip Log/.test(t.notes || '') && /\bref \w+/.test(t.notes || '');
+const isLinked = t => /Trip Log|^Transfer\b/.test(t.notes || '') && /\bref \w+/.test(t.notes || '');
 const expenseCats = () => {
   const rec = recurringSet(), u = usage(120);
   return S.data.lists.cats.filter(c => c.type === 'Expense' && !rec.has(c.name)).sort((a, b) => (u[b.name] || 0) - (u[a.name] || 0));
@@ -814,25 +817,55 @@ function renderMonth() {
 }
 
 /** Latest month-end balances from the Net Worth tab (sent by getNetWorth_ in the Apps Script).
- *  First group (EUR, the accounts you spend from) is always open; the rest fold to their total. */
+ *  Only the first group (€ – the French accounts) shows by default; MYR, gold and net worth sit
+ *  behind one tap and fold away again when you leave Month. Transfers of the month follow. */
+const CHEV = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>';
+const niceGroup = s => s.split(/\s+/).map((w, i) => /^[A-Z]{3}$/.test(w) ? w : i ? w.toLowerCase() : w[0] + w.slice(1).toLowerCase()).join(' ');
+function fmtAny(n, cur) {
+  if (cur === 'EUR') return fmt(n);
+  if (cur === 'MYR') return 'RM' + Number(n || 0).toLocaleString('en-MY', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  return fmtC(n, cur);
+}
 function accountsCard() {
-  const nw = S.data.netWorth;
-  if (!nw || !nw.groups || !nw.groups.length) return '';
-  const nice = s => s.split(/\s+/).map((w, i) => /^[A-Z]{3}$/.test(w) && w !== 'ALL' ? w : i ? w.toLowerCase() : w[0] + w.slice(1).toLowerCase()).join(' ');
+  const nw = S.data.netWorth && S.data.netWorth.groups && S.data.netWorth.groups.length ? S.data.netWorth : null, trs = S.data.transfers;
+  if (!nw && !trs) return '';
   const items = g => g.items.filter(x => x.value && !/price/i.test(x.name));
   const kv = x => `<div class="kv"><span>${esc(x.name)}</span><span class="num">${esc(x.text)}</span></div>`;
-  const chev = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>';
-  let h = `<div class="card acct"><div class="sec">Accounts <span class="tiny">as of ${esc(nw.asOf)}</span></div>`;
-  nw.groups.forEach((g, i) => {
-    if (!i) { h += items(g).map(kv).join('') + (g.total ? `<div class="kv tot"><span>${esc(g.total.name)}</span><span class="num">${esc(g.total.text)}</span></div>` : ''); return; }
-    const open = !!S.nwOpen[g.name], list = items(g);
-    if (!list.length && !g.total) return;
-    h += `<button class="grp ${open ? 'open' : ''}" data-nw="${esc(g.name)}"><span class="n">${esc(nice(g.name))}</span><span class="v num">${g.total ? esc(g.total.text) : ''}</span>${chev}</button>`
-      + (open ? `<div class="sub">${list.map(kv).join('')}</div>` : '');
-  });
-  const eur = nw.summary.find(x => /EUR/.test(x.name)), rm = nw.summary.find(x => /RM/.test(x.name));
-  if (eur || rm) h += `<div class="nw"><span class="muted small">Net worth</span><span class="num"><b>${esc((eur || rm).text)}</b>${eur && rm ? ` <span class="muted small">· ${esc(rm.text)}</span>` : ''}</span></div>`;
+  let h = `<div class="card acct"><div class="sec"><div>Accounts${nw ? ` <span class="tiny">· ${esc(nw.asOf)}</span>` : ''}</div>
+    ${trs ? '<button class="linkbtn" data-sheet="transfer" style="padding:0">Transfer</button>' : ''}</div>`;
+  if (nw) {
+    const [first, ...rest] = nw.groups;
+    h += items(first).map(kv).join('') + (first.total ? `<div class="kv tot"><span>${esc(first.total.name)}</span><span class="num">${esc(first.total.text)}</span></div>` : '');
+    const others = rest.filter(g => items(g).length || g.total);
+    if (S.nwMore) {
+      others.forEach(g => {
+        const open = !!S.nwOpen[g.name];
+        h += `<button class="grp ${open ? 'open' : ''}" data-nw="${esc(g.name)}"><span class="n">${esc(niceGroup(g.name))}</span><span class="v num">${g.total ? esc(g.total.text) : ''}</span>${CHEV}</button>`
+          + (open ? `<div class="sub">${items(g).map(kv).join('')}</div>` : '');
+      });
+      const eur = nw.summary.find(x => /EUR/.test(x.name)), rm = nw.summary.find(x => /RM/.test(x.name));
+      if (eur || rm) h += `<div class="nw"><span class="muted small">Net worth</span><span class="num"><b>${esc((eur || rm).text)}</b>${eur && rm ? ` <span class="muted small">· ${esc(rm.text)}</span>` : ''}</span></div>`;
+    }
+    if (others.length) h += `<button class="linkbtn" data-act="nwmore" style="margin-top:6px">${S.nwMore ? 'Hide' : 'Show ' + others.map(g => niceGroup(g.name)).join(' & ')}</button>`;
+  }
+  const key = S.data.cash.months[S.monthIdx].key;
+  const list = (trs || []).filter(x => (x.date || '').slice(0, 7) === key).sort((a, b) => b.date > a.date ? 1 : b.date < a.date ? -1 : (b.row || 1e9) - (a.row || 1e9));
+  if (list.length) h += `<div class="day" style="padding-top:16px"><span>Transfers this month</span></div>` + list.map(trRow).join('');
   return h + '</div>';
+}
+function trRow(x) {
+  const key = 'tr' + (x.row || x.pending), open = S.open === key;
+  const linked = x.ref && S.data.tx.some(t => /^Transfer\b/.test(t.notes || '') && (t.notes || '').indexOf('ref ' + x.ref) >= 0);
+  const sub = shortDate(x.date) + (x.notes ? ' · ' + esc(x.notes) : '') + (x.pending ? ' · <span class="pend">waiting to sync</span>' : '');
+  let more = '';
+  if (open) {
+    more = `<div class="more">${linked ? 'Also in Transactions as a saving (Transfer to MYR).' : 'Not counted in Cash Flow.'}
+      <div class="row">${x.pending ? `<button class="btn small" data-unq="${esc(x.pending)}" style="color:var(--bad)">Remove</button>`
+        : S.confirm === key ? `<button class="btn small danger" data-deltr="${x.row}">Delete</button><button class="btn small" data-act="cancel">Cancel</button>`
+        : `<button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
+  }
+  return `<div class="li" data-open="${key}"><div class="row">${avatar('transfer', I.swap)}<div class="mid"><div class="t">${esc(x.from)} → ${esc(x.to)}</div><div class="s">${sub}</div></div>
+    <div class="a num">${fmtAny(x.amount, x.cur)}${x.received ? `<small>${fmtAny(x.received, x.rcur)}</small>` : ''}</div></div>${more}</div>`;
 }
 
 /** The transaction list alone, so typing in search doesn't rebuild (and blur) the input. */
@@ -870,7 +903,7 @@ function txRow(t) {
   if (open) {
     more = `<div class="more">${t.trip ? 'Trip: ' + esc(t.trip) + '<br>' : ''}${t.topup > 0 ? `Swile ${fmt(t.swile)} + BP ${fmt(t.topup)}<br>` : ''}${t.notes ? esc(t.notes) : ''}
       <div class="row">${t.pending ? `<button class="btn small" data-unq="${esc(t.pending)}" style="color:var(--bad)">Remove</button>`
-        : isLinked(t) ? '<span>Exchange from a trip wallet – change it in Trips.</span>'
+        : isLinked(t) ? (/^Transfer\b/.test(t.notes) ? '<span>Part of a transfer – delete it under Accounts in Month.</span>' : '<span>Exchange from a trip wallet – change it in Trips.</span>')
         : S.confirm === key ? `<button class="btn small danger" data-deltx="${t.row}">Delete</button><button class="btn small" data-act="cancel">Cancel</button>`
         : `<button class="btn small" data-edit="${t.row}">Edit</button><button class="btn small" data-dup="${t.row}">Log again</button><button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
   }
@@ -1041,7 +1074,73 @@ function tlRow(e, ws) {
    ====================================================================== */
 const COMMON_CUR = ['SAR', 'USD', 'MYR', 'GBP', 'CHF', 'AED'];
 
+/** Accounts you can move money between: payment accounts (€) + the Net Worth tab's other-currency groups. */
+function transferAccounts() {
+  const out = S.data.lists.accounts.map(n => ({name: n, cur: 'EUR', pay: true}));
+  const nw = S.data.netWorth;
+  ((nw && nw.groups) || []).forEach(g => {
+    const m = g.name.match(/\b([A-Z]{3})\b/); if (!m || m[1] === 'EUR') return;
+    g.items.forEach(x => { if (/price|\(g\)/i.test(x.name)) return;
+      out.push({name: out.some(o => o.name === x.name) ? `${x.name} (${m[1]})` : x.name, cur: m[1]}); });
+  });
+  return out;
+}
+function trAccts() {
+  const A = transferAccounts(), sh = S.sh;
+  return {A, fa: A.find(a => a.name === sh.from) || A[0], ta: A.find(a => a.name === sh.to) || A[1] || A[0]};
+}
+function trHint() {
+  const sh = S.sh, {fa, ta} = trAccts(), a = parseAmt(sh.amount), r = parseAmt(sh.received);
+  if (fa.name === ta.name) return '<span style="color:var(--bad)">Pick two different accounts.</span>';
+  if (fa.cur !== ta.cur) return a > 0 && r > 0 ? `Rate: 1 ${fa.cur} = <b>${(r / a).toFixed(4)} ${ta.cur}</b>` : 'Received amount is optional – add it to keep the rate.';
+  return '';
+}
+function transferForm(dateNotes) {
+  const sh = S.sh, {A, fa, ta} = trAccts(), cross = fa.cur !== ta.cur;
+  const curs = [...new Set(A.map(a => a.cur))];
+  const opts = sel => curs.map(c => `<optgroup label="${c === 'EUR' ? '€ accounts' : esc(c) + ' accounts'}">${A.filter(a => a.cur === c)
+    .map(a => `<option value="${esc(a.name)}" ${a.name === sel ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</optgroup>`).join('');
+  const sym = c => c === 'EUR' ? '€' : c === 'MYR' ? 'RM' : c;
+  const canSave = fa.pay && fa.cur === 'EUR' && ta.cur !== 'EUR';
+  return `<h2>Transfer</h2><div class="muted small">Between your own accounts – not counted as spending.</div>
+    <div class="grid2"><div><div class="lbl">From</div><select data-sel="from">${opts(fa.name)}</select></div>
+      <div><div class="lbl">To</div><select data-sel="to">${opts(ta.name)}</select></div></div>
+    ${cross ? `<div class="grid2">
+        <div><div class="lbl">Sent</div><div class="amount sm"><span class="cur">${sym(fa.cur)}</span><input data-in="amount" inputmode="decimal" placeholder="0.00" value="${esc(sh.amount)}"></div></div>
+        <div><div class="lbl">Received</div><div class="amount sm"><span class="cur">${sym(ta.cur)}</span><input data-in="received" inputmode="decimal" placeholder="0.00" value="${esc(sh.received)}"></div></div></div>`
+      : `<div class="lbl">Amount</div><div class="amount sm"><span class="cur">${sym(fa.cur)}</span><input data-in="amount" inputmode="decimal" placeholder="0.00" value="${esc(sh.amount)}"></div>`}
+    <div class="hint" id="shHint">${trHint()}</div>
+    ${canSave ? `<label class="switch"><span>Extra saving – also count in Cash Flow<span class="muted" style="display:block;font-size:12px">Leave off for the monthly Wise transfer – it comes from Recurring.</span></span>
+      <span class="tgl"><input type="checkbox" data-chk="saving" ${sh.saving ? 'checked' : ''}><i></i></span></label>` : ''}
+    ${dateNotes}`;
+}
+async function saveTransfer() {
+  const sh = S.sh, {fa, ta} = trAccts(), a = r2(parseAmt(sh.amount)), r = r2(parseAmt(sh.received)), cross = fa.cur !== ta.cur;
+  if (fa.name === ta.name) return toast('Pick two different accounts.', [], {err: true});
+  if (!(a > 0)) return toast('Enter the amount.', [], {err: true});
+  const saving = !!sh.saving && fa.pay && fa.cur === 'EUR' && ta.cur !== 'EUR';
+  const p = {date: sh.date, from: fa.name, to: ta.name, amount: a, cur: fa.cur, received: cross ? r : 0, rcur: cross ? ta.cur : fa.cur, notes: sh.notes.trim(), saving};
+  const local = {transfer: Object.assign({row: null, ref: ''}, p, {rcur: cross && r ? ta.cur : ''})};
+  if (saving) local.tx = {date: p.date, cat: 'Transfer to MYR', item: 'Transfer → ' + p.to, amount: a, account: p.from, trip: '', notes: 'Transfer · ref pending', row: null, swile: 0, topup: 0};
+  const btn = $('shSave'); btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const out = await send('addTransfer', p, local);
+    closeSheet();
+    if (out.queued) { renderAll(); toast("Saved on this phone · syncs when you're back online"); return; }
+    (S.data.transfers = S.data.transfers || []).push(out.res.entry); if (out.res.tx) S.data.tx.push(out.res.tx);
+    renderAll(); toast(`Transferred ${fmtAny(a, fa.cur)} · ${esc(fa.name)} → ${esc(ta.name)}`);
+    softRefresh();
+  } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save'; }
+}
+
 function openSheet(kind, extra) {
+  if (kind === 'transfer') {
+    const A = transferAccounts();
+    S.sh = {kind, date: today(), notes: '', amount: '', received: '', from: A[0] && A[0].name, to: A[1] && A[1].name, saving: false};
+    renderSheet(); $('sheet').classList.add('on');
+    if (H().m !== 'sheet') history.pushState({...H(), m: 'sheet', d: H().d + 1}, '');
+    return;
+  }
   const t = tripByName(S.trip), ws = wallets(t.name);
   const withCash = ws.filter(w => w.balance > 0);
   const sh = {kind, date: today(), notes: '', item: '', amount: '', eur: '', cat: null};
@@ -1059,12 +1158,14 @@ function hideSheet() { $('sheet').classList.remove('on'); S.sh = null; }
 function closeSheet() { hideSheet(); if (H().m === 'sheet') history.back(); }
 
 function renderSheet() {
-  const sh = S.sh, t = tripByName(S.trip), ws = wallets(t.name), L = S.data.lists;
+  const sh = S.sh, L = S.data.lists, tr = sh.kind === 'transfer';
+  const t = tr ? null : tripByName(S.trip), ws = tr ? [] : wallets(t.name);
   const w = ws.find(x => x.cur === (sh.pay || sh.cur));
   const acctOpts = () => `<div class="opts c3">${L.accounts.map(a => `<button class="opt ${sh.account === a ? 'on' : ''}" data-k="account" data-v="${esc(a)}">${esc(a)}</button>`).join('')}</div>`;
   const dateNotes = `<div class="grid2"><div><div class="lbl">Date</div><input type="date" data-in="date" value="${sh.date}"></div>
     <div><div class="lbl">Notes</div><input data-in="notes" value="${esc(sh.notes)}" placeholder="Optional"></div></div>`;
   let h = `<div class="grab"></div>`;
+  if (tr) h += transferForm(dateNotes);
 
   if (sh.kind === 'spend') {
     const cur = sh.pay === 'EUR' ? '€' : sh.pay, a = parseAmt(sh.amount);
@@ -1142,6 +1243,7 @@ function countHint(w, actual) {
 }
 
 async function saveSheet() {
+  if (S.sh.kind === 'transfer') return saveTransfer();
   const sh = S.sh, t = tripByName(S.trip), ws = wallets(t.name), w = ws.find(x => x.cur === (sh.pay || sh.cur));
   const a = r2(parseAmt(sh.amount)), e = r2(parseAmt(sh.eur));
   let action, p, local;
@@ -1203,11 +1305,17 @@ $('sheetPanel').addEventListener('click', e => {
   if (e.target.closest('[data-act="close"]')) return closeSheet();
   if (e.target.id === 'shSave') return saveSheet();
 });
+$('sheetPanel').addEventListener('change', e => {
+  const sel = e.target.dataset.sel, chk = e.target.dataset.chk;
+  if (sel) { S.sh[sel] = e.target.value; S.sh.received = ''; S.sh.saving = false; renderSheet(); }
+  if (chk) S.sh[chk] = e.target.checked;
+});
 $('sheetPanel').addEventListener('input', e => {
   const k = e.target.dataset.in; if (!k) return;
   const sh = S.sh;
   if (k === 'curOther') { const v = e.target.value.toUpperCase().replace(/[^A-Z]/g, ''); if (v.length === 3) { sh.cur = v; renderSheet(); } return; }
   sh[k] = e.target.value;
+  if (sh.kind === 'transfer') { if ($('shHint')) $('shHint').innerHTML = trHint(); return; }
   const t = tripByName(S.trip), w = wallets(t.name).find(x => x.cur === (sh.pay || sh.cur)), hint = $('shHint');
   if (!hint) return;
   if (sh.kind === 'spend') hint.innerHTML = spendHint(w, parseAmt(sh.amount));
@@ -1236,6 +1344,7 @@ function renderAll() {
 }
 function go(view, trip) {
   if (view !== 'add') refreshIfDue();
+  if (view !== 'month') { S.nwMore = false; S.nwOpen = {}; }
   S.view = view; S.open = S.confirm = null;
   if (view === 'trips') S.trip = trip || null;
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
@@ -1351,9 +1460,13 @@ async function listClick(e) {
     if (k === 'zero') S.showZero = !S.showZero; if (k === 'all') S.showAllTx = !S.showAllTx; if (k === 'cancel') S.confirm = null;
     if (k === 'search') S.search = S.search == null ? '' : null;
     if (k === 'clearcat') S.catF = null;
+    if (k === 'nwmore') { S.nwMore = !S.nwMore; if (!S.nwMore) S.nwOpen = {}; }
     rerender();
     if (k === 'search' && $('txSearch')) $('txSearch').focus();
     return; }
+  const dtr = e.target.closest('[data-deltr]');
+  if (dtr) { const x = (S.data.transfers || []).find(r => r.row === +dtr.dataset.deltr);
+    try { await run('deleteTransfer', x.row, {from: x.from, amount: x.amount}); S.open = S.confirm = null; toast('Transfer deleted'); await refresh(true); } catch (err) { fail(err); } return; }
   const nwb = e.target.closest('[data-nw]');
   if (nwb) { S.nwOpen[nwb.dataset.nw] = !S.nwOpen[nwb.dataset.nw]; return renderMonth(); }
   const fc = e.target.closest('[data-fcat]');
