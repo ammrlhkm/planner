@@ -206,6 +206,15 @@ select{background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),
 .chip{display:inline-flex;align-items:center;gap:6px;background:var(--soft);color:var(--accent);font-size:13px;font-weight:650;padding:6px 12px;border-radius:99px;margin-bottom:6px}
 #txCard{scroll-margin-top:72px}
 #txSearch{margin-bottom:8px;min-height:42px;padding:9px 13px}
+.acct .kv{padding:6px 0}
+.acct .kv.tot{font-weight:700;border-top:1px solid var(--line);margin-top:4px;padding-top:9px}
+.acct .kv.tot span:first-child{color:var(--text)}
+.acct .grp{width:100%;display:flex;align-items:center;gap:8px;padding:11px 0 5px;font-size:14px;text-align:left}
+.acct .grp .n{flex:1;font-weight:650} .acct .grp .v{font-weight:700}
+.acct .grp svg{width:16px;height:16px;color:var(--faint);transition:transform .2s var(--ease)} .acct .grp.open svg{transform:rotate(180deg)}
+.acct .sub{padding-left:2px;font-size:13.5px} .acct .sub .kv{padding:4px 0}
+.acct .nw{display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-top:12px;padding-top:12px;border-top:1px solid var(--line)}
+.acct .nw b{font-size:20px;font-weight:780;letter-spacing:-.02em}
 .pos{color:var(--good)} .pend{color:var(--amber);font-weight:650}
 .kv{display:flex;justify-content:space-between;gap:10px;font-size:14px;padding:5px 0}
 .kv span:first-child{color:var(--muted)}
@@ -466,7 +475,7 @@ applyTheme(document.documentElement.dataset.theme || 'auto', false);
    state & data
    ====================================================================== */
 const S = {
-  data: null, view: 'add', monthIdx: 0, catF: null, search: null, editSc: false, busy: false, offline: false,
+  data: null, view: 'add', monthIdx: 0, catF: null, search: null, nwOpen: {}, editSc: false, busy: false, offline: false,
   open: null, confirm: null, showAllTx: false, showZero: false, trip: null, f: null, sh: null,
 };
 
@@ -780,6 +789,8 @@ function renderMonth() {
     <div class="small" style="color:${left < 0 ? 'var(--bad)' : 'var(--muted)'}">${left >= 0 ? fmt(left) + ' left' : '<b>' + fmt(-left) + ' over budget</b>'}${pace}</div>
     <div class="stats"><div><span>Income</span><b class="num">${fmt0(c.totals.income[i])}</b></div><div><span>Saved</span><b class="num">${fmt0(c.totals.saving[i])}</b></div><div><span>End balance</span><b class="num">${fmt0(c.totals.end[i])}</b></div></div></div>`;
 
+  h += accountsCard();
+
   h += `<div class="card"><div class="sec">Needs · Wants · Savings <span class="tiny">actual / target</span></div>` +
     [['Needs', c.check.needs], ['Wants', c.check.wants], ['Savings', c.check.savings]].map(([n, [a, t]]) => {
       const act = a[i], tgt = t[i], p = tgt > 0 ? act / tgt : (act > 0 ? 2 : 0);
@@ -800,6 +811,28 @@ function renderMonth() {
     <div id="txList"></div></div>`;
   $('monthBody').innerHTML = h;
   renderTxList();
+}
+
+/** Latest month-end balances from the Net Worth tab (sent by getNetWorth_ in the Apps Script).
+ *  First group (EUR, the accounts you spend from) is always open; the rest fold to their total. */
+function accountsCard() {
+  const nw = S.data.netWorth;
+  if (!nw || !nw.groups || !nw.groups.length) return '';
+  const nice = s => s.split(/\s+/).map((w, i) => /^[A-Z]{3}$/.test(w) && w !== 'ALL' ? w : i ? w.toLowerCase() : w[0] + w.slice(1).toLowerCase()).join(' ');
+  const items = g => g.items.filter(x => x.value && !/price/i.test(x.name));
+  const kv = x => `<div class="kv"><span>${esc(x.name)}</span><span class="num">${esc(x.text)}</span></div>`;
+  const chev = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="m6 9 6 6 6-6"/></svg>';
+  let h = `<div class="card acct"><div class="sec">Accounts <span class="tiny">as of ${esc(nw.asOf)}</span></div>`;
+  nw.groups.forEach((g, i) => {
+    if (!i) { h += items(g).map(kv).join('') + (g.total ? `<div class="kv tot"><span>${esc(g.total.name)}</span><span class="num">${esc(g.total.text)}</span></div>` : ''); return; }
+    const open = !!S.nwOpen[g.name], list = items(g);
+    if (!list.length && !g.total) return;
+    h += `<button class="grp ${open ? 'open' : ''}" data-nw="${esc(g.name)}"><span class="n">${esc(nice(g.name))}</span><span class="v num">${g.total ? esc(g.total.text) : ''}</span>${chev}</button>`
+      + (open ? `<div class="sub">${list.map(kv).join('')}</div>` : '');
+  });
+  const eur = nw.summary.find(x => /EUR/.test(x.name)), rm = nw.summary.find(x => /RM/.test(x.name));
+  if (eur || rm) h += `<div class="nw"><span class="muted small">Net worth</span><span class="num"><b>${esc((eur || rm).text)}</b>${eur && rm ? ` <span class="muted small">· ${esc(rm.text)}</span>` : ''}</span></div>`;
+  return h + '</div>';
 }
 
 /** The transaction list alone, so typing in search doesn't rebuild (and blur) the input. */
@@ -1321,6 +1354,8 @@ async function listClick(e) {
     rerender();
     if (k === 'search' && $('txSearch')) $('txSearch').focus();
     return; }
+  const nwb = e.target.closest('[data-nw]');
+  if (nwb) { S.nwOpen[nwb.dataset.nw] = !S.nwOpen[nwb.dataset.nw]; return renderMonth(); }
   const fc = e.target.closest('[data-fcat]');
   if (fc) { S.catF = S.catF === fc.dataset.fcat ? null : fc.dataset.fcat; S.open = null; renderMonth();
     if (S.catF) $('txCard').scrollIntoView({behavior: 'smooth', block: 'start'}); return; }
