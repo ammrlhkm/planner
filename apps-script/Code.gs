@@ -34,11 +34,6 @@ const CFG = {
   TRIP_RANGE: 'B5:H19',         // Trip · Dates · Notes · Budget · Spent · Remaining · % used
 
   CASH_SHEET: 'Cash Flow',
-  CASH_RANGE: 'B1:V60',         // index 0 = column B
-  CASH_HEADER_ROW: 4,
-  CASH_FIRST_MONTH_IDX: 2,      // column D
-  CASH_LAST_MONTH_IDX: 15,      // column Q
-  CASH_BUDGET_IDX: 18,          // column T (MONTHLY BUDGET)
 };
 
 /* ------------------------------------------------------------------ */
@@ -683,33 +678,49 @@ function readTx_(ss, tz) {
   return { rows: rows, last: last };
 }
 
+/**
+ * Cash Flow, located by labels – never by fixed columns:
+ *   header row  = the row (within the first 10) holding "MONTHLY BUDGET"
+ *   month cols  = every header cell that is a date;  budget col = "MONTHLY BUDGET"
+ *   rows        = found by their column-B label, below the header
+ * Each month also gets closed: true once it has ended or its "Net salary" has arrived.
+ */
 function readCash_(ss, tz) {
-  const v = ss.getSheetByName(CFG.CASH_SHEET).getRange(CFG.CASH_RANGE).getValues();
-  const hdr = v[CFG.CASH_HEADER_ROW - 1];
+  const sh = ss.getSheetByName(CFG.CASH_SHEET);
+  if (!sh) throw new Error('Cash Flow tab "' + CFG.CASH_SHEET + '" not found.');
+  const nr = Math.min(sh.getLastRow(), 200), nc = sh.getLastColumn();
+  if (nr < 2 || nc < 3) throw new Error('Cash Flow tab looks empty.');
+  const v = sh.getRange(1, 2, nr, nc - 1).getValues();   // index 0 = column B
+  const isBudget = x => String(x).trim().toUpperCase() === 'MONTHLY BUDGET';
+  let h = -1;
+  for (let i = 0; i < Math.min(10, nr); i++) if (v[i].some(isBudget)) { h = i; break; }
+  if (h < 0) throw new Error('Cash Flow: no "MONTHLY BUDGET" header in the first 10 rows.');
+  const hdr = v[h], bcol = hdr.findIndex(isBudget);
   const months = [];
-  for (let c = CFG.CASH_FIRST_MONTH_IDX; c <= CFG.CASH_LAST_MONTH_IDX; c++) {
-    const d = hdr[c];
-    if (d instanceof Date) {
-      months.push({ key: Utilities.formatDate(d, tz, 'yyyy-MM'), label: Utilities.formatDate(d, tz, 'MMM yy'), col: c });
-    }
-  }
+  hdr.forEach((d, c) => { if (d instanceof Date) months.push({ key: Utilities.formatDate(d, tz, 'yyyy-MM'), label: Utilities.formatDate(d, tz, 'MMM yy'), col: c }); });
+  if (!months.length) throw new Error('Cash Flow: no month columns (dates) in header row ' + (h + 1) + '.');
+
   const idx = {};
-  v.forEach((r, i) => { const k = String(r[0]).trim(); if (k && !(k in idx)) idx[k] = i; });
+  for (let i = h + 1; i < v.length; i++) { const k = String(v[i][0]).trim(); if (k && !(k in idx)) idx[k] = i; }
+  const need = ['TOTAL INCOME', 'TOTAL EXPENSE', 'TOTAL SAVING'].filter(k => idx[k] == null);
+  if (need.length) throw new Error('Cash Flow: row label' + (need.length > 1 ? 's' : '') + ' not found in column B: ' + need.join(', ') + '.');
   const series = label => months.map(m => (idx[label] == null ? 0 : num_(v[idx[label]][m.col])));
-  const budgetOf = label => (idx[label] == null ? 0 : num_(v[idx[label]][CFG.CASH_BUDGET_IDX]));
+  const budgetOf = label => (idx[label] == null ? 0 : num_(v[idx[label]][bcol]));
   const section = (start, end) => {
     const a = idx[start], b = idx[end], out = [];
     if (a == null || b == null) return out;
     for (let i = a + 1; i < b; i++) {
       const name = String(v[i][0]).trim();
       if (!name) continue;
-      out.push({ name: name, group: String(v[i][1]).trim(), budget: num_(v[i][CFG.CASH_BUDGET_IDX]),
-        vals: months.map(m => num_(v[i][m.col])) });
+      out.push({ name: name, group: String(v[i][1]).trim(), budget: num_(v[i][bcol]), vals: months.map(m => num_(v[i][m.col])) });
     }
     return out;
   };
+  const sal = recurringSalary_(ss);
+  const salary = series(sal.cat);
+  const nowKey = Utilities.formatDate(new Date(), tz, 'yyyy-MM');
   return {
-    months: months.map(m => ({ key: m.key, label: m.label })),
+    months: months.map((m, i) => ({ key: m.key, label: m.label, closed: m.key < nowKey || salary[i] > 0 })),
     income: section('INCOME', 'TOTAL INCOME'),
     expenses: section('EXPENSES', 'TOTAL EXPENSE'),
     savings: section('SAVINGS', 'TOTAL SAVING'),
@@ -718,12 +729,44 @@ function readCash_(ss, tz) {
       start: series('START BALANCE'), end: series('END BALANCE'),
     },
     budget: { income: budgetOf('TOTAL INCOME'), expense: budgetOf('TOTAL EXPENSE'), saving: budgetOf('TOTAL SAVING') },
+    expectedIncome: budgetOf('TOTAL INCOME'),
+    salary: { cat: sal.cat, day: sal.day, vals: salary },
+    targets: readTargets_(ss),
     check: {
       needs: [series('Needs - actual'), series('Needs - target')],
       wants: [series('Wants - actual'), series('Wants - target')],
       savings: [series('Savings - actual'), series('Savings - target')],
     },
   };
+}
+
+/** The salary line on Recurring (category "Net salary"): its category and usual day. */
+function recurringSalary_(ss) {
+  const out = { cat: 'Net salary', day: 30 };
+  const sh = ss.getSheetByName(CFG.RECURRING_SHEET);
+  if (!sh) return out;
+  const v = sh.getRange(1, 2, Math.min(sh.getLastRow(), 60), 6).getDisplayValues();
+  const h = v.findIndex(r => r.some(x => /^usual day$/i.test(String(x).trim())));
+  if (h < 0) return out;
+  const cc = v[h].findIndex(x => /^category$/i.test(String(x).trim())), dc = v[h].findIndex(x => /^usual day$/i.test(String(x).trim()));
+  const row = v.slice(h + 1).find(r => /^net salary$/i.test(String(r[cc]).trim())) || v.slice(h + 1).find(r => /salary/i.test(String(r[0]) + ' ' + String(r[cc])));
+  if (!row) return out;
+  if (cc >= 0 && String(row[cc]).trim()) out.cat = String(row[cc]).trim();
+  const d = parseInt(row[dc], 10);
+  if (d >= 1 && d <= 31) out.day = d;
+  return out;
+}
+
+/** Needs / Wants / Savings targets (fractions of income) from Settings' General block. */
+function readTargets_(ss) {
+  const out = { needs: 0.3, wants: 0.15, savings: 0.5 };
+  const sh = ss.getSheetByName(CFG.SETTINGS_SHEET);
+  if (!sh) return out;
+  sh.getRange('B1:C20').getValues().forEach(r => {
+    const m = String(r[0]).match(/^(Needs|Wants|Savings) target/i), x = Number(r[1]);
+    if (m && x > 0) out[m[1].toLowerCase()] = x > 1 ? x / 100 : x;
+  });
+  return out;
 }
 
 function readTrips_(ss, tz) {

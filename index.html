@@ -174,6 +174,10 @@ select{background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),
 .big{font-size:36px;font-weight:780;letter-spacing:-.03em;line-height:1.1}
 .bar{height:8px;border-radius:99px;background:var(--field);overflow:hidden;margin:14px 0 8px}
 .bar i{display:block;height:100%;border-radius:99px;background:var(--good);transition:width .5s var(--ease)}
+.bar{position:relative} .bar .mk{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--text);opacity:.45;border-radius:1px}
+.bar.neu i{background:var(--accent);opacity:.75}
+.mnav .badge{margin-left:8px;vertical-align:2px;font-size:11.5px}
+.badge.open{background:color-mix(in srgb,var(--accent) 14%,transparent);color:var(--accent)}
 .bar.amber i{background:var(--amber)} .bar.bad i{background:var(--bad)} .bar.acc i{background:var(--accent)}
 .stats{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:16px}
 .stats div{background:var(--field);border-radius:13px;padding:10px 12px;min-width:0}
@@ -843,31 +847,73 @@ function refreshIfDue() { if (softTimer) { clearTimeout(softTimer); softTimer = 
 /* ======================================================================
    MONTH
    ====================================================================== */
+/** Open = salary not in yet for a current/future month: judged on pace, not on income.
+ *  Closed = month over or salary arrived: the full verdict against actual income. */
+function monthState(c, i) {
+  const m = c.months[i], now = today().slice(0, 7);
+  const sal = c.salary ? c.salary.vals[i] : ((c.income || []).find(x => /^net salary$/i.test(x.name)) || {vals: []}).vals[i];
+  const closed = typeof m.closed === 'boolean' ? m.closed : m.key < now || sal > 0;
+  const [y, mo] = m.key.split('-').map(Number), N = new Date(y, mo, 0).getDate();
+  const day = Math.min((c.salary && c.salary.day) || 30, N);
+  return {closed, current: m.key === now, future: m.key > now, N, D: new Date().getDate(), salaryLabel: day + ' ' + MON[mo - 1]};
+}
+const pct0 = x => Math.round(x * 100) + '%';
+
 function renderMonth() {
   const c = S.data.cash, i = S.monthIdx, m = c.months[i];
   if (!m) { $('monthBody').innerHTML = '<div class="card empty">No months found on Cash Flow.</div>'; return; }
-  $('mLabel').textContent = m.label;
+  const st = monthState(c, i);
+  $('mLabel').innerHTML = esc(m.label) + (st.closed ? '<span class="badge">Closed</span>' : `<span class="badge open">Open · salary ~${esc(st.salaryLabel)}</span>`);
   $('prevM').style.visibility = i === 0 ? 'hidden' : ''; $('nextM').style.visibility = i === c.months.length - 1 ? 'hidden' : '';
-  const spent = c.totals.expense[i], budget = c.budget.expense, left = r2(budget - spent);
-  let pace = '';
-  if (m.key === today().slice(0, 7) && left > 0) {
-    const [y, mo] = m.key.split('-').map(Number), dl = new Date(y, mo, 0).getDate() - new Date().getDate() + 1;
-    pace = ` · ${fmt0(left / dl)}/day for ${dl} days`;
-  }
-  let h = `<div class="card"><div class="sec">Spent this month</div>
-    <div class="row" style="align-items:baseline"><div class="big num">${fmt(spent)}</div><div class="muted small">of ${fmt0(budget)}</div></div>
-    ${bar(spent, budget)}
-    <div class="small" style="color:${left < 0 ? 'var(--bad)' : 'var(--muted)'}">${left >= 0 ? fmt(left) + ' left' : '<b>' + fmt(-left) + ' over budget</b>'}${pace}</div>
-    <div class="stats"><div><span>Income</span><b class="num">${fmt0(c.totals.income[i])}</b></div><div><span>Saved</span><b class="num">${fmt0(c.totals.saving[i])}</b></div><div><span>End balance</span><b class="num">${fmt0(c.totals.end[i])}</b></div></div></div>`;
+  const spent = c.totals.expense[i] || 0, budget = (c.budget && c.budget.expense) || 0, left = r2(budget - spent);
+  const expIncome = c.expectedIncome || (c.budget && c.budget.income) || 0, plannedSave = (c.budget && c.budget.saving) || 0;
+  const T = c.targets || {needs: 0.3, wants: 0.15, savings: 0.5};
 
+  // --- spending vs budget (both states) + pace in the current open month
+  let paceLine = '', marker = '';
+  if (budget > 0 && st.current && !st.closed) {
+    const exp = budget * st.D / st.N, dl = st.N - st.D + 1, diff = spent - exp;
+    marker = `<span class="mk" style="left:${Math.min(100, exp / budget * 100).toFixed(1)}%" title="Expected by today ${fmt0(exp)}"></span>`;
+    paceLine = `<div class="small muted" style="margin-top:4px">${left > 0 ? `${fmt0(left / dl)}/day to stay on plan · ` : ''}${Math.abs(diff) < 1 ? 'on pace' :
+      diff < 0 ? `<span style="color:var(--good)">${fmt0(-diff)} under pace</span>` : `<span style="color:${diff > budget * 0.1 ? 'var(--bad)' : 'var(--amber, var(--muted))'}">${fmt0(diff)} over pace</span>`} <span style="color:var(--faint)">(expected ${fmt0(exp)} by today)</span></div>`;
+  }
+  const barH = budget > 0 ? bar(spent, budget).replace('</div>', marker + '</div>') : '';
+  const leftTxt = !budget ? 'No spending budget in Cash Flow (MONTHLY BUDGET on TOTAL EXPENSE)'
+    : left >= 0 ? fmt(left) + ' left' + (st.current && !st.closed ? ` · day ${st.D} of ${st.N}` : '') : '<b>' + fmt(-left) + ' over budget</b>';
+  let h = `<div class="card"><div class="sec">Spent this month</div>
+    <div class="row" style="align-items:baseline"><div class="big num">${fmt(spent)}</div>${budget ? `<div class="muted small">of ${fmt0(budget)}</div>` : ''}</div>
+    ${barH}
+    <div class="small" style="color:${left < 0 && budget ? 'var(--bad)' : 'var(--muted)'}">${leftTxt}</div>${paceLine}`;
+  if (st.closed) {
+    const inc = c.totals.income[i] || 0, sav = c.totals.saving[i] || 0;
+    h += `<div class="stats"><div><span>Income</span><b class="num">${fmt0(inc)}</b></div>
+      <div><span>Saved${inc > 0 ? ' · ' + pct0(sav / inc) : ''}</span><b class="num">${fmt0(sav)}</b></div>
+      <div><span>End balance</span><b class="num">${fmt0(c.totals.end[i])}</b></div></div></div>`;
+  } else {
+    h += `<div class="stats"><div><span>Received so far</span><b class="num">${fmt0(c.totals.income[i])}</b></div>
+      <div><span>Expected income</span><b class="num">${expIncome ? fmt0(expIncome) : '—'}</b></div>
+      <div><span>Planned saving</span><b class="num">${plannedSave ? fmt0(plannedSave) : '—'}</b></div></div></div>`;
+  }
   h += accountsCard();
 
-  h += `<div class="card"><div class="sec">Needs · Wants · Savings <span class="tiny">actual / target</span></div>` +
-    [['Needs', c.check.needs], ['Wants', c.check.wants], ['Savings', c.check.savings]].map(([n, [a, t]]) => {
-      const act = a[i], tgt = t[i], p = tgt > 0 ? act / tgt : (act > 0 ? 2 : 0);
-      const cls = n === 'Savings' ? (p >= 1 ? '' : p >= 0.8 ? 'amber' : 'bad') : barClass(p);
-      return `<div class="meter"><div class="row"><span>${n}</span><span class="small num"><b>${fmt0(act)}</b> <span class="muted">/ ${fmt0(tgt)}</span></span></div>${bar(act, tgt, cls)}</div>`;
-    }).join('') + '</div>';
+  // --- Needs · Wants · Savings
+  if (st.closed) {
+    h += `<div class="card"><div class="sec">Needs · Wants · Savings <span class="tiny">actual / target</span></div>` +
+      [['Needs', c.check.needs], ['Wants', c.check.wants], ['Savings', c.check.savings]].map(([n, [a, t]]) => {
+        const act = a[i] || 0, tgt = t[i] || 0, p = tgt > 0 ? act / tgt : 0;
+        const cls = n === 'Savings' ? (p >= 1 ? '' : p >= 0.8 ? 'amber' : 'bad') : barClass(p);
+        return `<div class="meter"><div class="row"><span>${n}</span><span class="small num"><b>${fmt0(act)}</b> <span class="muted">/ ${tgt ? fmt0(tgt) : '—'}</span></span></div>${tgt ? bar(act, tgt, cls) : ''}</div>`;
+      }).join('') + '</div>';
+  } else {
+    const nd = (c.check.needs[0] || [])[i] || 0, wt = (c.check.wants[0] || [])[i] || 0, sv = c.totals.saving[i] || 0;
+    const tN = expIncome * T.needs, tW = expIncome * T.wants, tS = plannedSave || expIncome * T.savings;
+    const meter = (n, act, tgt, note) => `<div class="meter"><div class="row"><span>${n}</span><span class="small num">${note || `<b>${fmt0(act)}</b> <span class="muted">/ ${tgt ? fmt0(tgt) : '—'}</span>`}</span></div>${tgt ? bar(Math.min(act, tgt), tgt, 'neu') : ''}</div>`;
+    h += `<div class="card"><div class="sec">Needs · Wants · Savings <span class="tiny">Projected · salary expected ~${esc(st.salaryLabel)}</span></div>
+      ${meter(`Needs <span class="muted small">${pct0(T.needs)}</span>`, nd, tN)}
+      ${meter(`Wants <span class="muted small">${pct0(T.wants)}</span>`, wt, tW)}
+      ${meter('Savings', sv, tS, `<b>${fmt0(sv)}</b> <span class="muted">so far · ${fmt0(tS)} planned after salary</span>`)}
+      ${expIncome ? `<div class="hint">Targets from expected income ${fmt0(expIncome)}. The verdict comes once the salary is in.</div>` : ''}</div>`;
+  }
 
   const all = c.expenses.map(e => ({name: e.name, a: e.vals[i], b: e.budget})).filter(e => e.a || e.b);
   const used = all.filter(e => e.a).sort((x, y) => y.a - x.a), unused = all.filter(e => !e.a);
