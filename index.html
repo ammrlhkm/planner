@@ -200,6 +200,12 @@ select{background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),
 .day{display:flex;justify-content:space-between;font-size:12px;font-weight:650;color:var(--muted);padding:14px 0 4px}
 .sec + .day{padding-top:0}
 .day + .li{border-top:0}
+.icon-btn.sm{width:30px;height:30px;margin:-6px -6px -6px 0} .icon-btn.sm svg{width:17px;height:17px}
+.icon-btn.sm.on{background:var(--soft);color:var(--accent)}
+.meter[data-fcat]{cursor:pointer} .meter.sel > .row > span:first-child{color:var(--accent);font-weight:650}
+.chip{display:inline-flex;align-items:center;gap:6px;background:var(--soft);color:var(--accent);font-size:13px;font-weight:650;padding:6px 12px;border-radius:99px;margin-bottom:6px}
+#txCard{scroll-margin-top:72px}
+#txSearch{margin-bottom:8px;min-height:42px;padding:9px 13px}
 .pos{color:var(--good)} .pend{color:var(--amber);font-weight:650}
 .kv{display:flex;justify-content:space-between;gap:10px;font-size:14px;padding:5px 0}
 .kv span:first-child{color:var(--muted)}
@@ -285,6 +291,8 @@ body[data-view="add"] #toast{bottom:calc(var(--nav-h) + 80px + env(safe-area-ins
 
   <!-- ===================== ADD ===================== -->
   <section id="view-add" class="on">
+    <div id="editBar" class="banner hidden"><div class="tx"><b>Editing entry</b><span id="editWhat"></span></div>
+      <button class="btn small" id="editCancel" style="background:var(--card)">Cancel</button></div>
     <div id="tripBanner"></div>
     <div class="hscroll" id="quick"></div>
 
@@ -395,6 +403,7 @@ const I = {
   spend: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg>',
   swap: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4 3 8l4 4"/><path d="M3 8h14"/><path d="m17 20 4-4-4-4"/><path d="M21 16H7"/></svg>',
   back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h11a5 5 0 0 1 0 10h-3"/></svg>',
+  search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>',
   chev: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" style="width:18px;height:18px;color:var(--faint)"><path d="m9 18 6-6-6-6"/></svg>',
 };
 
@@ -457,7 +466,7 @@ applyTheme(document.documentElement.dataset.theme || 'auto', false);
    state & data
    ====================================================================== */
 const S = {
-  data: null, view: 'add', monthIdx: 0, editSc: false, busy: false, offline: false,
+  data: null, view: 'add', monthIdx: 0, catF: null, search: null, editSc: false, busy: false, offline: false,
   open: null, confirm: null, showAllTx: false, showZero: false, trip: null, f: null, sh: null,
 };
 
@@ -588,7 +597,9 @@ const effAccount = () => lockedAcct() ? 'Splitwise' : S.f.account;
 function renderAdd() {
   const L = S.data.lists, f = S.f;
   // trip banner
-  const at = activeTrip(today());
+  const at = !f.edit && activeTrip(today());
+  $('editBar').classList.toggle('hidden', !f.edit);
+  if (f.edit) $('editWhat').textContent = `${f.edit.item} · ${shortDate(f.edit.date)} · ${fmt(Math.abs(f.edit.amount))}`;
   $('tripBanner').innerHTML = at ? `<div class="banner"><div class="ico">${I.plane}</div><div class="tx"><b>${esc(at)}</b>Paying in cash abroad? Log it in the trip wallet.</div>
     <button class="btn small" data-opentrip="${esc(at)}" style="background:var(--card)">Open</button></div>` : '';
 
@@ -648,7 +659,7 @@ function renderHints() {
   if (f.split) parts.push('shared');
   if ($('notes').value.trim()) parts.push('note');
   $('detailsSum').textContent = parts.join(' · ');
-  if (!S.busy) $('save').textContent = share > 0 ? 'Save ' + fmt(share) : 'Save';
+  if (!S.busy) $('save').textContent = (f.edit ? 'Update' : 'Save') + (share > 0 ? ' ' + fmt(share) : '');
 }
 
 function frequentList() {
@@ -663,6 +674,7 @@ function frequentList() {
   return Object.entries(map).filter(([k, m]) => m.n >= 2 && !pinned.has(k)).map(e => e[1]).sort((a, b) => b.n - a.n || (b.last > a.last ? 1 : -1)).slice(0, 6);
 }
 function renderQuick() {
+  if (S.f && S.f.edit) return $('quick').classList.add('hidden');   // no one-tap saves while editing
   const sc = S.data.shortcuts, fr = frequentList(); S._freq = fr;
   let h = sc.map(s => `<button class="qchip pin" data-sc="${esc(s.id)}"><b>${esc(s.item)}</b><span>${S.editSc ? '<span style="color:var(--bad)">Tap to remove</span>' : fmt(s.amount) + ' · ' + esc(s.account)}</span></button>`).join('');
   if (!S.editSc) h += fr.map((m, i) => `<button class="qchip" data-fr="${i}"><b>${esc(m.item)}</b><span>${fmt(m.amount)} · ${esc(m.account)}</span></button>`).join('');
@@ -673,6 +685,18 @@ function fillFrom(m) {
   resetForm(); $('amount').value = m.amount; $('item').value = m.item;
   setCat(m.cat, true); S.f.account = m.account; S.f.accountTouched = true; renderAdd();
 }
+/** Open an existing transaction in the Add form; Update replaces it. */
+function startEdit(t) {
+  resetForm();
+  const f = S.f; f.edit = t;
+  $('amount').value = Math.abs(t.amount); $('item').value = t.item; $('notes').value = t.notes || '';
+  setCat(t.cat, true); f.account = t.account; f.accountTouched = true;
+  f.date = t.date; f.trip = t.trip || ''; f.tripTouched = true; f.details = true;
+  history.pushState({v: 'add', t: null, d: H().d + 1, m: 'edit'}, '');
+  go('add');
+}
+/** Leave edit mode; back through history when the edit has its own entry. */
+function endEdit() { if (H().m === 'edit') history.back(); else { resetForm(); renderAll(); } }
 
 async function save() {
   if (S.busy) return;
@@ -683,16 +707,19 @@ async function save() {
   if (!acct) return toast('Pick how you paid.', [], {err: true});
   let notes = $('notes').value.trim();
   if (f.split) notes = `Split: total ${fmt(total)}, my share ${fmt(share)}, ${f.paidBy === 'me' ? 'I paid' : 'paid by someone else'}` + (notes ? ' · ' + notes : '');
-  await addTxFlow({date: f.date, cat: f.cat, item, amount: r2(share), account: acct, trip: f.trip, notes}, $('save'));
+  const p = {date: f.date, cat: f.cat, item, amount: r2(share), account: acct, trip: f.trip, notes};
+  await (f.edit ? updateTxFlow(f.edit, p, $('save')) : addTxFlow(p, $('save')));
 }
 
+function localTx(p) {
+  const used = S.data.tx.filter(t => t.date === p.date && t.account === 'Swile').reduce((s, t) => s + (t.swile || 0), 0);
+  const sw = p.account === 'Swile' ? Math.min(p.amount, Math.max(0, S.data.lists.swileLimit - used)) : 0;
+  return {tx: Object.assign({}, p, {row: null, swile: sw, topup: p.account === 'Swile' ? r2(p.amount - sw) : 0})};
+}
 async function addTxFlow(p, btn) {
   S.busy = true; if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
   try {
-    const used = S.data.tx.filter(t => t.date === p.date && t.account === 'Swile').reduce((s, t) => s + (t.swile || 0), 0);
-    const sw = p.account === 'Swile' ? Math.min(p.amount, Math.max(0, S.data.lists.swileLimit - used)) : 0;
-    const local = {tx: Object.assign({}, p, {row: null, swile: sw, topup: p.account === 'Swile' ? r2(p.amount - sw) : 0})};
-    const out = await send('addTx', p, local);
+    const out = await send('addTx', p, localTx(p));
     if (btn) resetForm(true);
     if (out.queued) { renderAll(); toast(`Saved on this phone · ${fmt(p.amount)} · ${esc(p.cat)}<br><span style="opacity:.75">Syncs when you're back online</span>`); return; }
     const r = out.res; S.data.tx.push(r); renderAll();
@@ -702,10 +729,36 @@ async function addTxFlow(p, btn) {
     if (!S.data.shortcuts.some(s => s.item === r.item && s.cat === r.cat && s.account === r.account && s.amount === r.amount))
       actions.push({label: '★ Pin', fn: () => run('saveShortcut', {item: r.item, cat: r.cat, amount: r.amount, account: r.account, trip: ''}).then(l => { S.data.shortcuts = l; renderQuick(); toast('Pinned – one tap saves it next time'); }, fail)});
     toast(msg, actions);
-    refresh(true);
+    softRefresh();
   } catch (e) { fail(e); }
   finally { S.busy = false; if (btn) { btn.disabled = false; renderHints(); } }
 }
+
+/** Edit = remove the old row, then add the new one (existing script actions, no backend change).
+ *  Old row goes first so Swile's daily limit isn't counted twice. If the network drops after the
+ *  delete, the new version waits in the offline queue, so nothing is lost. */
+async function updateTxFlow(old, p, btn) {
+  S.busy = true; btn.disabled = true; btn.textContent = 'Saving…';
+  try { await run('deleteTx', old.row, {item: old.item, amount: old.amount}); }
+  catch (e) { S.busy = false; btn.disabled = false; renderHints(); return fail(e); }   // nothing changed
+  S.data.tx = S.data.tx.filter(t => t.row !== old.row);
+  try {
+    const out = await send('addTx', p, localTx(p));
+    if (!out.queued) S.data.tx.push(out.res);
+    endEdit();
+    toast(out.queued ? `Updated on this phone · ${esc(p.item)}<br><span style="opacity:.75">Syncs when you're back online</span>` : `Updated ${esc(p.item)} · ${fmt(p.amount)}`);
+  } catch (e) {
+    const orig = {date: old.date, cat: old.cat, item: old.item, amount: Math.abs(old.amount), account: old.account, trip: old.trip || '', notes: old.notes || ''};
+    S.f.edit = null; renderAdd();   // old row is gone: the form now saves as a new entry
+    toast(`Couldn't save the change: ${esc(errMsg(e))}`, [{label: 'Restore original', fn: () => addTxFlow(orig, null)}], {err: true, ms: 15000});
+  } finally { S.busy = false; btn.disabled = false; renderHints(); refresh(true); }   // rows shifted: reload
+}
+
+/* After an add, reload a few seconds later instead of at once, so several quick entries
+   share one reload. Opening Month or Trips reloads straight away if one is still due. */
+let softTimer = null;
+function softRefresh() { clearTimeout(softTimer); softTimer = setTimeout(() => { softTimer = null; refresh(true); }, 4000); }
+function refreshIfDue() { if (softTimer) { clearTimeout(softTimer); softTimer = null; refresh(true); } }
 
 /* ======================================================================
    MONTH
@@ -736,15 +789,30 @@ function renderMonth() {
 
   const all = c.expenses.map(e => ({name: e.name, a: e.vals[i], b: e.budget})).filter(e => e.a || e.b);
   const used = all.filter(e => e.a).sort((x, y) => y.a - x.a), unused = all.filter(e => !e.a);
-  const row = e => `<div class="meter"><div class="row"><span>${esc(e.name)}</span><span class="small num"><b>${fmt(e.a)}</b> <span class="muted">/ ${fmt0(e.b)}</span></span></div>${bar(e.a, e.b)}</div>`;
-  h += `<div class="card"><div class="sec">By category</div>${used.map(row).join('') || '<div class="empty">Nothing spent yet.</div>'}
+  const row = e => `<div class="meter ${S.catF === e.name ? 'sel' : ''}" data-fcat="${esc(e.name)}"><div class="row"><span>${esc(e.name)}</span><span class="small num"><b>${fmt(e.a)}</b> <span class="muted">/ ${fmt0(e.b)}</span></span></div>${bar(e.a, e.b)}</div>`;
+  h += `<div class="card"><div class="sec">By category <span class="tiny">tap to filter</span></div>${used.map(row).join('') || '<div class="empty">Nothing spent yet.</div>'}
     ${unused.length ? (S.showZero ? unused.map(row).join('') : '') + `<button class="linkbtn" data-act="zero" style="margin-top:8px">${S.showZero ? 'Hide unused' : unused.length + ' with nothing spent'}</button>` : ''}</div>`;
 
-  const list = S.data.tx.filter(t => (t.date || '').slice(0, 7) === m.key).sort((a, b) => (b.date > a.date ? 1 : b.date < a.date ? -1 : (b.row || 1e9) - (a.row || 1e9)));
-  const shown = S.showAllTx ? list : list.slice(0, 8);
-  h += `<div class="card"><div class="sec">Transactions <span>${list.length}</span></div>${byDay(shown.map(t => ({d: t.date, t})), r => txRow(r.t), r => r.t.amount > 0 ? r.t.amount : 0) || '<div class="empty">Nothing logged yet.</div>'}
-    ${list.length > 8 ? `<button class="linkbtn" data-act="all" style="margin-top:8px">${S.showAllTx ? 'Show fewer' : 'Show all ' + list.length}</button>` : ''}</div>`;
+  h += `<div class="card" id="txCard"><div class="sec">Transactions <span class="row" style="gap:8px"><span id="txCount"></span>
+      <button class="icon-btn sm ${S.search != null ? 'on' : ''}" data-act="search" aria-label="Search">${I.search}</button></span></div>
+    ${S.search != null ? `<input id="txSearch" type="search" placeholder="Search item, category, account, note" value="${esc(S.search)}" autocomplete="off">` : ''}
+    ${S.catF ? `<button class="chip" data-act="clearcat">${esc(S.catF)} <span aria-label="Clear filter">✕</span></button>` : ''}
+    <div id="txList"></div></div>`;
   $('monthBody').innerHTML = h;
+  renderTxList();
+}
+
+/** The transaction list alone, so typing in search doesn't rebuild (and blur) the input. */
+function renderTxList() {
+  const m = S.data.cash.months[S.monthIdx], q = (S.search || '').trim().toLowerCase();
+  let list = S.data.tx.filter(t => (t.date || '').slice(0, 7) === m.key);
+  if (S.catF) list = list.filter(t => t.cat === S.catF);
+  if (q) list = list.filter(t => [t.item, t.cat, t.account, t.notes, t.trip].some(v => String(v || '').toLowerCase().includes(q)));
+  list.sort((a, b) => (b.date > a.date ? 1 : b.date < a.date ? -1 : (b.row || 1e9) - (a.row || 1e9)));
+  const filtered = !!(S.catF || q), shown = S.showAllTx || filtered ? list : list.slice(0, 8);
+  $('txCount').textContent = filtered ? `${list.length} · ${fmt(list.reduce((s, t) => s + t.amount, 0))}` : list.length;
+  $('txList').innerHTML = (byDay(shown.map(t => ({d: t.date, t})), r => txRow(r.t), r => r.t.amount > 0 ? r.t.amount : 0) || `<div class="empty">${filtered ? 'No matches.' : 'Nothing logged yet.'}</div>`)
+    + (!filtered && list.length > 8 ? `<button class="linkbtn" data-act="all" style="margin-top:8px">${S.showAllTx ? 'Show fewer' : 'Show all ' + list.length}</button>` : '');
 }
 
 const hue = s => { let h = 0; for (const c of String(s || '')) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
@@ -771,7 +839,7 @@ function txRow(t) {
       <div class="row">${t.pending ? `<button class="btn small" data-unq="${esc(t.pending)}" style="color:var(--bad)">Remove</button>`
         : isLinked(t) ? '<span>Exchange from a trip wallet – change it in Trips.</span>'
         : S.confirm === key ? `<button class="btn small danger" data-deltx="${t.row}">Delete</button><button class="btn small" data-act="cancel">Cancel</button>`
-        : `<button class="btn small" data-dup="${t.row}">Log again</button><button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
+        : `<button class="btn small" data-edit="${t.row}">Edit</button><button class="btn small" data-dup="${t.row}">Log again</button><button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
   }
   return `<div class="li" data-open="${key}"><div class="row">${isLinked(t) ? avatar(t.cat, t.amount < 0 ? I.back : I.swap) : avatar(t.cat)}<div class="mid"><div class="t">${esc(t.item)}</div><div class="s">${sub}</div></div>
     <div class="a num ${t.amount < 0 ? 'pos' : ''}">${t.amount < 0 ? '+' + fmt(-t.amount) : fmt(t.amount)}</div></div>${more}</div>`;
@@ -1086,7 +1154,7 @@ async function saveSheet() {
     renderAll();
     const msg = {Spend: `Spent ${fmtC(p.amount, p.cur)}`, Exchange: `Exchanged ${fmt(p.eur)} → ${fmtC(p.amount, p.cur)}`, Reconvert: `Reconverted ${fmtC(p.amount, p.cur)} → ${fmt(p.eur)}`, Adjust: 'Cash difference logged'}[p.type];
     toast(msg + ' ✓');
-    refresh(true);
+    softRefresh();
   } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save'; }
 }
 
@@ -1122,7 +1190,8 @@ const TITLES = {add: 'Add expense', month: 'Month', trips: 'Trips'};
 function setHeader() {
   const inTrip = S.view === 'trips' && S.trip;
   document.body.dataset.view = S.view;
-  $('title').textContent = inTrip ? S.trip : S.view === 'add' && S.f && S.f.type === 'income' ? 'Add income' : TITLES[S.view];
+  $('title').textContent = inTrip ? S.trip : S.view === 'add' && S.f && S.f.edit ? 'Edit entry'
+    : S.view === 'add' && S.f && S.f.type === 'income' ? 'Add income' : TITLES[S.view];
   $('backBtn').classList.toggle('hidden', !inTrip);
 }
 function renderAll() {
@@ -1133,6 +1202,7 @@ function renderAll() {
   setHeader();
 }
 function go(view, trip) {
+  if (view !== 'add') refreshIfDue();
   S.view = view; S.open = S.confirm = null;
   if (view === 'trips') S.trip = trip || null;
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
@@ -1140,7 +1210,7 @@ function go(view, trip) {
   renderAll(); window.scrollTo(0, 0);
 }
 /* ---- history: the phone's back gesture returns to the previous screen ----
-   Each entry: {v: view, t: trip, d: depth, m: 'sheet' | 'setup'}. Add is the root (d 0);
+   Each entry: {v: view, t: trip, d: depth, m: 'sheet' | 'setup' | 'edit'}. Add is the root (d 0);
    Month / Trips sit at d 1 (tabs replace each other); a trip, sheet or Settings goes on top.
    Below the root sits an exit guard (d -1): backing onto it only shows "again to exit". */
 const H = () => history.state || {v: 'add', t: null, d: 0};
@@ -1148,7 +1218,7 @@ let pendingNav = null;
 function navigate(view, trip) {
   const cur = H();
   if (trip) { const st = {v: 'trips', t: trip, d: cur.d + 1}; history.pushState(st, ''); return go('trips', trip); }
-  if (cur.v === view && !cur.t && !cur.m) return window.scrollTo(0, 0);
+  if (cur.v === view && !cur.t && (!cur.m || cur.m === 'edit')) return window.scrollTo(0, 0);
   const st = {v: view, t: null, d: view === 'add' ? 0 : 1};
   if (cur.d < st.d) history.pushState(st, '');
   else if (cur.d === st.d) history.replaceState(st, '');
@@ -1160,6 +1230,7 @@ window.addEventListener('popstate', e => {
   if (pendingNav) { st = pendingNav; pendingNav = null; history.replaceState(st, ''); }
   if (st.d === -1) return exitPrompt();
   if (st.m !== 'sheet' && S.sh) hideSheet();
+  if (st.m !== 'edit' && S.f && S.f.edit) { resetForm(); renderAdd(); }   // leaving an edit cancels it
   if (st.m !== 'setup' && CONF) $('setup').classList.add('hidden');
   if (st.v !== S.view || (st.v === 'trips' && (st.t || null) !== S.trip)) go(st.v, st.t);
 });
@@ -1215,6 +1286,7 @@ $('date').onchange = e => { S.f.date = e.target.value || today(); if (!S.f.tripT
 document.querySelectorAll('#details [data-d]').forEach(b => b.onclick = () => { S.f.date = addDays(today(), +b.dataset.d); if (!S.f.tripTouched) S.f.trip = activeTrip(S.f.date); renderAdd(); });
 $('trip').onchange = e => { S.f.trip = e.target.value; S.f.tripTouched = true; renderHints(); };
 $('save').onclick = save;
+$('editCancel').onclick = endEdit;
 $('quick').onclick = async e => {
   if (e.target.closest('#editSc')) { S.editSc = !S.editSc; return renderQuick(); }
   const fr = e.target.closest('[data-fr]'); if (fr) return fillFrom(S._freq[+fr.dataset.fr]);
@@ -1244,7 +1316,15 @@ async function listClick(e) {
   const a = e.target.closest('[data-act]');
   if (a) { const k = a.dataset.act;
     if (k === 'zero') S.showZero = !S.showZero; if (k === 'all') S.showAllTx = !S.showAllTx; if (k === 'cancel') S.confirm = null;
-    return rerender(); }
+    if (k === 'search') S.search = S.search == null ? '' : null;
+    if (k === 'clearcat') S.catF = null;
+    rerender();
+    if (k === 'search' && $('txSearch')) $('txSearch').focus();
+    return; }
+  const fc = e.target.closest('[data-fcat]');
+  if (fc) { S.catF = S.catF === fc.dataset.fcat ? null : fc.dataset.fcat; S.open = null; renderMonth();
+    if (S.catF) $('txCard').scrollIntoView({behavior: 'smooth', block: 'start'}); return; }
+  const ed = e.target.closest('[data-edit]'); if (ed) { const t = S.data.tx.find(x => x.row === +ed.dataset.edit); if (t) startEdit(t); return; }
   const unq = e.target.closest('[data-unq]'); if (unq) return unqueue(unq.dataset.unq);
   const ask = e.target.closest('[data-ask]'); if (ask) { S.confirm = ask.dataset.ask; return rerender(); }
   const dup = e.target.closest('[data-dup]'); if (dup) { const t = S.data.tx.find(x => x.row === +dup.dataset.dup); if (t) { fillFrom(t); navigate('add'); } return; }
@@ -1260,6 +1340,7 @@ async function listClick(e) {
   if (op && !e.target.closest('.more')) { S.open = S.open === op.dataset.open ? null : op.dataset.open; S.confirm = null; rerender(); }
 }
 $('monthBody').onclick = listClick;
+$('monthBody').addEventListener('input', e => { if (e.target.id === 'txSearch') { S.search = e.target.value; S.open = null; renderTxList(); } });
 $('tripsBody').onclick = listClick;
 $('tripBanner').onclick = listClick;
 
