@@ -115,6 +115,7 @@ function getNetWorthDetail() {
       if (/^Net Worth \(RM\)$/i.test(label)) out.totals.rm = vals;
       if (/^Net Worth \(EUR\)$/i.test(label)) out.totals.eur = vals;
       if (/^1 EUR to MYR$/i.test(label)) out.totals.rate = vals;
+      if (/^Planned path/i.test(label)) out.totals.plan = vals;
       continue;
     }
     if (/^Total/i.test(label)) { g.total = { name: label, vals: vals }; continue; }

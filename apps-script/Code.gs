@@ -66,8 +66,12 @@ const ACTIONS = {
   setTheme: setTheme,
 };
 
+/** Per-request memo: Settings lists and the Balance check / Net Worth layout are read once per call. */
+var MEMO_ = {};
+
 function doPost(e) {
   let out;
+  MEMO_ = {};
   try {
     const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     checkKey_(req.key);
@@ -384,16 +388,22 @@ function ensureTripLog_(ss) {
 function writeTx_(ss, tz, t) {
   const C = CFG.COL;
   const sh = ss.getSheetByName(CFG.TX_SHEET);
-  const row = readTx_(ss, tz).last + 1;
+  const all = readTx_(ss, tz), row = all.last + 1;
   ensureRow_(sh, row);
   if (t.amount < 0) allowNegativeAmounts_(sh);
   sh.getRange(row, C.DATE).setValue(Utilities.parseDate(t.date, tz, 'yyyy-MM-dd'));
   sh.getRange(row, C.CAT, 1, 4).setValues([[t.cat, t.item, t.amount, t.account]]);
   sh.getRange(row, C.TRIP, 1, 2).setValues([[t.trip || '', t.notes || '']]);
-  SpreadsheetApp.flush();
-  const hi = sh.getRange(row, C.SWILE, 1, 2).getValues()[0];
+  // Swile split, worked out here exactly as columns H/I do (no recalculation wait):
+  // Swile pays up to the daily limit minus what Swile already paid that day; BP tops up the rest.
+  let swile = 0, topup = 0;
+  if (t.account === 'Swile') {
+    const used = all.rows.filter(r => r.date === t.date && r.account === 'Swile').reduce((a, r) => a + r.swile, 0);
+    swile = round2_(Math.min(t.amount, Math.max(0, readLists_(ss).swileLimit - used)));
+    topup = round2_(t.amount - swile);
+  }
   const out = { row: row, date: t.date, cat: t.cat, item: t.item, amount: t.amount, account: t.account,
-    swile: num_(hi[0]), topup: num_(hi[1]), trip: t.trip || '', notes: t.notes || '' };
+    swile: swile, topup: topup, trip: t.trip || '', notes: t.notes || '' };
   adjustForTx_(ss, tz, out, 1);
   return out;
 }
@@ -423,7 +433,6 @@ function deleteTxRow_(ss, row, last) {
   sh.getRange(last, C.DATE).clearContent();
   sh.getRange(last, C.CAT, 1, 4).clearContent();
   sh.getRange(last, C.TRIP, 1, 2).clearContent();
-  SpreadsheetApp.flush();
   adjustForTx_(ss, ss.getSpreadsheetTimeZone(),
     { cat: String(gone[0]), amount: num_(gone[2]), account: String(gone[3]), swile: num_(gone[4]), topup: num_(gone[5]) }, -1);
 }
@@ -517,6 +526,10 @@ function bump_(cell, delta) {
 
 /** Rows of Cash Flow → BALANCE CHECK: one per account, months from column D. */
 function balanceBlock_(ss, tz) {
+  if (MEMO_.bal !== undefined) return MEMO_.bal;
+  return (MEMO_.bal = balanceBlockRead_(ss, tz));
+}
+function balanceBlockRead_(ss, tz) {
   const sh = ss.getSheetByName(CFG.CASH_SHEET);
   const n = Math.min(sh.getLastRow(), 150);
   const lab = sh.getRange(1, 2, n, 1).getDisplayValues().map(r => String(r[0]).trim());
@@ -533,6 +546,10 @@ function balanceBlock_(ss, tz) {
 
 /** Net Worth tab: header row 4, labels in B, months in C..O; rows above SUMMARY hold the accounts. */
 function nwBlock_(ss, tz) {
+  if (MEMO_.nw !== undefined) return MEMO_.nw;
+  return (MEMO_.nw = nwBlockRead_(ss, tz));
+}
+function nwBlockRead_(ss, tz) {
   const sh = ss.getSheetByName(BAL.NW);
   if (!sh) return null;
   const n = Math.min(sh.getLastRow(), 80) - 3;
@@ -628,6 +645,7 @@ function deleteShortcut(id) {
 /* ------------------------------------------------------------------ */
 
 function readLists_(ss) {
+  if (MEMO_.lists) return MEMO_.lists;
   const st = ss.getSheetByName(CFG.SETTINGS_SHEET);
   const cats = st.getRange(CFG.CAT_RANGE).getValues()
     .filter(r => String(r[0]).trim())
@@ -640,7 +658,7 @@ function readLists_(ss) {
     .map(r => String(r[0]).trim()).filter(c => c && names.indexOf(c) >= 0);
   const tripNames = ss.getSheetByName(CFG.TRAVEL_SHEET).getRange(CFG.TRIP_RANGE).getValues()
     .map(r => String(r[0]).trim()).filter(String);
-  return { cats: cats, accounts: accounts, swileLimit: swileLimit, recurring: unique_(recurring), tripNames: tripNames };
+  return (MEMO_.lists = { cats: cats, accounts: accounts, swileLimit: swileLimit, recurring: unique_(recurring), tripNames: tripNames });
 }
 
 function readTx_(ss, tz) {

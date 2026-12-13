@@ -230,6 +230,16 @@ select{background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),
 .mrow{display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:9px 0;font-size:14px} .mrow + .mrow{border-top:1px solid var(--line)}
 .mrow .v{font-weight:650;font-variant-numeric:tabular-nums} .mrow .c{font-size:12.5px;font-variant-numeric:tabular-nums;min-width:86px;text-align:right}
 .neg{color:var(--bad)}
+:root{--s1:#257de0;--s2:#f47230;--s3:#00b894}
+:root[data-theme="dark"]{--s1:#338ced;--s2:#e76624;--s3:#00a888}
+@media (prefers-color-scheme: dark){:root[data-theme="auto"]{--s1:#338ced;--s2:#e76624;--s3:#00a888}}
+.segbar{display:flex;gap:2px;height:8px;margin:12px 0 4px}
+.segbar i{display:block;height:100%;border-radius:99px;min-width:4px}
+.key{display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:8px;vertical-align:-1px;flex:none}
+.lkey{display:inline-block;width:16px;height:0;border-top:2px solid var(--chart);margin-right:6px;vertical-align:3px}
+.lkey.dash{border-top:1.5px dashed var(--muted)}
+.chleg{display:flex;gap:14px;font-size:12px;color:var(--muted);margin-top:8px}
+.mrow .sh{font-size:12px;color:var(--muted);min-width:34px;text-align:right;font-variant-numeric:tabular-nums}
 .edit-grp{margin-top:16px} .edit-grp:first-of-type{margin-top:4px}
 .edit-grp .gh{display:flex;justify-content:space-between;font-size:12px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin-bottom:6px}
 .erow{display:flex;align-items:center;gap:10px;padding:4px 0}
@@ -516,6 +526,7 @@ function setData(d) {
     if (q.local && q.local.entry) d.tripLog.push(Object.assign({}, q.local.entry, {pending: q.p.cid}));
     if (q.local && q.local.transfer) (d.transfers = d.transfers || []).push(Object.assign({}, q.local.transfer, {pending: q.p.cid}));
   });
+  Object.values(inflight).forEach(t => { if (!d.tx.some(x => x.cid === t.cid)) d.tx.push(t); });   // still on its way
   if (!S.f) { resetForm(); pickDefaultMonth(); }
   renderAll(); renderOffline();
 }
@@ -757,22 +768,50 @@ function localTx(p) {
   const sw = p.account === 'Swile' ? Math.min(p.amount, Math.max(0, S.data.lists.swileLimit - used)) : 0;
   return {tx: Object.assign({}, p, {row: null, swile: sw, topup: p.account === 'Swile' ? r2(p.amount - sw) : 0})};
 }
-async function addTxFlow(p, btn) {
-  S.busy = true; if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
-  try {
-    const out = await send('addTx', p, localTx(p));
-    if (btn) resetForm(true);
-    if (out.queued) { renderAll(); toast(`Saved on this phone · ${fmt(p.amount)} · ${esc(p.cat)}<br><span style="opacity:.75">Syncs when you're back online</span>`); return; }
-    const r = out.res; S.data.tx.push(r); renderAll();
-    let msg = `Saved ${fmt(r.amount)} · ${esc(r.cat)}`;
-    if (r.topup > 0) msg += `<br><span style="opacity:.75">${fmt(r.topup)} from BP (Swile limit)</span>`;
-    const actions = [{label: 'Undo', fn: () => run('deleteTx', r.row, {item: r.item, amount: r.amount}).then(() => { toast('Removed'); refresh(true); }, fail)}];
-    if (!S.data.shortcuts.some(s => s.item === r.item && s.cat === r.cat && s.account === r.account && s.amount === r.amount))
-      actions.push({label: '★ Pin', fn: () => run('saveShortcut', {item: r.item, cat: r.cat, amount: r.amount, account: r.account, trip: ''}).then(l => { S.data.shortcuts = l; renderQuick(); toast('Pinned – one tap saves it next time'); }, fail)});
-    toast(msg, actions);
-    softRefresh();
-  } catch (e) { fail(e); }
-  finally { S.busy = false; if (btn) { btn.disabled = false; renderHints(); } }
+/* Saving doesn't wait for the sheet: the entry shows at once ("saving…") and the form is ready for
+   the next one while the script writes it. If the script refuses it, it goes back into the form;
+   if the connection drops, it waits in the offline queue like any entry saved offline. */
+const inflight = {};
+function addTxFlow(p, btn) {
+  p.cid = p.cid || uid();
+  const loc = localTx(p), t = Object.assign({}, loc.tx, {cid: p.cid, saving: true});
+  inflight[p.cid] = t; S.data.tx.push(t);
+  if (btn) resetForm(true);
+  renderAll();
+  const drop = () => { delete inflight[p.cid]; S.data.tx = S.data.tx.filter(x => x !== t); };
+  const job = run('addTx', p).then(r => {
+    drop(); S.data.tx.push(r); renderAll(); softRefresh(); return r;
+  }, e => {
+    drop();
+    if (e instanceof NetError) {
+      const q = store.get('queue', []); q.push({action: 'addTx', p, local: loc}); store.set('queue', q);
+      S.data.tx.push(Object.assign({}, loc.tx, {pending: p.cid})); S.offline = true; renderOffline(); renderAll();
+      toast(`Saved on this phone · ${fmt(p.amount)} · ${esc(p.cat)}<br><span style="opacity:.75">Syncs when you're back online</span>`);
+    } else {
+      renderAll();
+      toast(`Not saved: ${esc(errMsg(e))}`, [{label: 'Back to form', fn: () => refill(p)}], {err: true, ms: 15000});
+    }
+    return null;
+  });
+  let msg = `Saved ${fmt(p.amount)} · ${esc(p.cat)}`;
+  if (loc.tx.topup > 0) msg += `<br><span style="opacity:.75">${fmt(loc.tx.topup)} from BP (Swile limit)</span>`;
+  const actions = [{label: 'Undo', fn: () => job.then(r => {
+    if (!r) return unqueue(p.cid);
+    return run('deleteTx', r.row, {item: r.item, amount: r.amount}).then(() => { S.data.tx = S.data.tx.filter(x => x.row !== r.row); renderAll(); toast('Removed'); refresh(true); }, fail);
+  })}];
+  if (!S.data.shortcuts.some(s => s.item === p.item && s.cat === p.cat && s.account === p.account && s.amount === p.amount))
+    actions.push({label: '★ Pin', fn: () => run('saveShortcut', {item: p.item, cat: p.cat, amount: p.amount, account: p.account, trip: ''}).then(l => { S.data.shortcuts = l; renderQuick(); toast('Pinned – one tap saves it next time'); }, fail)});
+  toast(msg, actions);
+  return job;
+}
+/** Put a refused entry back into the Add form. */
+function refill(p) {
+  if (S.view !== 'add') navigate('add');
+  resetForm(); const f = S.f;
+  $('amount').value = p.amount; $('item').value = p.item; $('notes').value = (p.notes || '').replace(/^Split: [^·]*(· )?/, '');
+  setCat(p.cat, true); f.account = p.account; f.accountTouched = true;
+  f.date = p.date; f.trip = p.trip || ''; f.tripTouched = true; f.details = true;
+  go('add');
 }
 
 /** Edit = remove the old row, then add the new one (existing script actions, no backend change).
@@ -950,8 +989,8 @@ function byDay(rows, render, total) {
   return h;
 }
 function txRow(t) {
-  const key = 'tx' + (t.row || t.pending), open = S.open === key;
-  const sub = [esc(t.cat), esc(t.account)].join(' · ') + (t.pending ? ' · <span class="pend">waiting to sync</span>' : '');
+  const key = 'tx' + (t.row || t.pending || t.cid), open = S.open === key && !t.saving;
+  const sub = [esc(t.cat), esc(t.account)].join(' · ') + (t.saving ? ' · <span class="pend">saving…</span>' : t.pending ? ' · <span class="pend">waiting to sync</span>' : '');
   let more = '';
   if (open) {
     more = `<div class="more">${t.trip ? 'Trip: ' + esc(t.trip) + '<br>' : ''}${t.topup > 0 ? `Swile ${fmt(t.swile)} + BP ${fmt(t.topup)}<br>` : ''}${t.notes ? esc(t.notes) : ''}
@@ -1418,12 +1457,15 @@ function renderWorth() {
       <div class="hero">${RM(last.rm)}</div>
       <div class="row" style="align-items:center;margin-top:2px"><div class="muted small">${rate ? '≈ ' + fmt0(last.rm / rate) : ''}</div>
         ${prev ? `<div class="delta ${ch < 0 ? 'neg' : 'pos'}">${ch < 0 ? '−' : '+'}${RM(Math.abs(ch))} vs ${esc(prev.label.slice(0, 3))}</div>` : ''}</div>
-      <div class="row" style="margin-top:14px"><span class="muted small">${W.range === '1y' ? 'Last 12 months' : 'Since ' + esc(hist[0].label)}</span>
+      ${planLine(d, last)}
+      <div class="row" style="margin-top:14px"><span class="muted small">${W.range === '1y' ? 'Last 12 months' : 'Since ' + esc(hist[0].label)}${planPts(d, last).length ? ' · plan to ' + esc(planPts(d, last).pop().label) : ''}</span>
         <div class="seg inline" id="wRange"><button data-r="1y" class="${W.range === '1y' ? 'on' : ''}">1Y</button><button data-r="all" class="${W.range === 'all' ? 'on' : ''}">All</button></div></div>
-      <div class="chartbox" id="wChart"></div></div>`;
+      <div class="chartbox" id="wChart"></div>
+      ${planPts(d, last).length || (d.history || []).some(x => planAt(d, x.key) != null) ? '<div class="chleg"><span><i class="lkey"></i>Net worth</span><span><i class="lkey dash"></i>Planned path</span></div>' : ''}</div>`;
   }
   // month-end update
   h += W.edit ? editCard(d) : `<button class="btn" data-w="edit" style="margin-bottom:12px;background:var(--card);box-shadow:var(--shadow)">Update month-end balances</button>`;
+  h += whereCard(d) + yearCard(hist);
   // month by month (also the chart's table view)
   if (hist.length) {
     const rows = hist.map((x, i) => ({x, ch: i ? x.rm - hist[i - 1].rm : null})).reverse();
@@ -1433,37 +1475,107 @@ function renderWorth() {
       ${rows.length > 12 ? `<button class="linkbtn" data-w="all" style="margin-top:6px">${W.showAll ? 'Show fewer' : 'Show all ' + rows.length + ' months'}</button>` : ''}</div>`;
   }
   box.innerHTML = h;
-  if (last) drawWorthChart(W.range === '1y' ? hist.slice(-13) : hist);
+  if (last) drawWorthChart((W.range === '1y' ? hist.slice(-13) : hist).map(x => Object.assign({plan: planAt(d, x.key)}, x)).concat(planPts(d, last)));
+}
+
+/* --- planned path (Net Worth → "Planned path (RM)") --- */
+function planAt(d, key) { const i = d.months.findIndex(m => m.key === key), v = i >= 0 ? (d.totals.plan || [])[i] : null; return typeof v === 'number' ? v : null; }
+/** Plan points after the last recorded month: the chart continues them as a dashed line. */
+function planPts(d, last) {
+  return d.months.map((m, i) => ({key: m.key, label: fullMonth(m), rm: null, plan: (d.totals.plan || [])[i]}))
+    .filter(x => last && x.key > last.key && typeof x.plan === 'number');
+}
+const fullMonth = m => { const [y, mo] = m.key.split('-'); return ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][+mo - 1] + ' ' + y; };
+function planLine(d, last) {
+  const p = last && planAt(d, last.key); if (p == null) return '';
+  const gap = last.rm - p, tol = Math.max(50, Math.abs(p) * 0.001);
+  return `<div class="small" style="margin-top:6px">${Math.abs(gap) < tol ? '<span class="muted">On plan</span>'
+    : `<b class="${gap < 0 ? 'neg' : 'pos'}">${gap < 0 ? 'Behind' : 'Ahead of'} plan by ${RM(Math.abs(gap))}</b> <span class="muted">· plan ${RM(p)}</span>`}</div>`;
+}
+
+/* --- where it sits: groups and accounts in RM for the latest month the sheet has a total for --- */
+function holdings(d, mi) {
+  const rate = (d.totals.rate || [])[mi] || 0, groups = [], accts = [];
+  const v = (r, i) => (typeof r.vals[i] === 'number' ? r.vals[i] : null);
+  d.groups.forEach(g => {
+    let t = 0, n = 0;
+    const push = (name, x, px) => { if (x == null) return; t += x; n++; accts.push({name, rm: x, prev: px}); };
+    if (g.cur) g.rows.forEach(r => { const k = g.cur === 'EUR' ? rate : 1, pr = (d.totals.rate || [])[mi - 1] || rate;
+      push(r.name, v(r, mi) == null ? null : v(r, mi) * k, mi > 0 && v(r, mi - 1) != null ? v(r, mi - 1) * (g.cur === 'EUR' ? pr : 1) : null); });
+    else {
+      const gr = g.rows.find(r => r.unit === 'g'), pr = g.rows.find(r => r.unit === 'RM/g');
+      const val = i => gr && pr && v(gr, i) != null && v(pr, i) != null ? v(gr, i) * v(pr, i) : null;
+      if (gr) push(gr.name.replace(/\s*\(g\)$/i, ''), val(mi), mi > 0 ? val(mi - 1) : null);
+      g.rows.filter(r => r.unit === 'MYR').forEach(r => push(r.name.replace(/\s*\(RM\)$/i, ''), v(r, mi), mi > 0 ? v(r, mi - 1) : null));
+    }
+    if (n) groups.push({name: niceGroup(g.name), rm: t});
+  });
+  return {groups, accts};
+}
+function whereCard(d) {
+  let mi = -1;
+  (d.totals.rm || []).forEach((x, i) => { if (typeof x === 'number' && (d.current < 0 || i <= d.current)) mi = i; });
+  if (mi < 0) return '';
+  const {groups, accts} = holdings(d, mi), tot = groups.reduce((a, g) => a + Math.max(0, g.rm), 0);
+  if (!tot) return '';
+  const pct = x => Math.round(Math.max(0, x) / tot * 100) + '%';
+  const sorted = accts.filter(a => Math.abs(a.rm) >= 0.5).sort((a, b) => b.rm - a.rm), shown = W.allAcc ? sorted : sorted.slice(0, 6);
+  return `<div class="card"><div class="sec">Where it sits <span class="tiny">${esc(d.months[mi].label)} · RM</span></div>
+    <div class="segbar" role="img" aria-label="${esc(groups.map(g => g.name + ' ' + RM(g.rm) + ', ' + pct(g.rm)).join('; '))}">${groups.map((g, i) => g.rm > 0 ? `<i style="flex:${g.rm} 1 0;background:var(--s${i + 1})" title="${esc(g.name)} · ${RM(g.rm)} · ${pct(g.rm)}"></i>` : '').join('')}</div>
+    ${groups.map((g, i) => `<div class="mrow"><span><i class="key" style="background:var(--s${i + 1})"></i>${esc(g.name)}</span><span class="row" style="gap:12px"><span class="v">${RM(g.rm)}</span><span class="sh">${pct(g.rm)}</span></span></div>`).join('')}
+    <div class="gh" style="font-size:12px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:16px 0 2px">By account${mi > 0 ? ' · change on ' + esc(d.months[mi - 1].label.slice(0, 3)) : ''}</div>
+    ${shown.map(a => { const ch = a.prev == null ? null : a.rm - a.prev;
+      return `<div class="mrow"><span>${esc(a.name)}</span><span class="row" style="gap:12px"><span class="v">${RM(a.rm)}</span><span class="sh">${pct(a.rm)}</span>${mi > 0 ? `<span class="c ${ch == null || Math.abs(ch) < 0.5 ? 'muted' : ch < 0 ? 'neg' : 'pos'}" style="min-width:70px">${ch == null || Math.abs(ch) < 0.5 ? '—' : (ch < 0 ? '−' : '+') + RM(Math.abs(ch))}</span>` : ''}</span></div>`; }).join('')}
+    ${sorted.length > 6 ? `<button class="linkbtn" data-w="acc" style="margin-top:6px">${W.allAcc ? 'Show fewer' : 'Show all ' + sorted.length + ' accounts'}</button>` : ''}</div>`;
+}
+
+/* --- year by year: year-end figure and growth on the year before (first year: on the first record) --- */
+function yearCard(hist) {
+  if (hist.length < 2) return '';
+  const years = [];
+  hist.forEach(x => { const y = x.key.slice(0, 4), cur = years[years.length - 1]; if (cur && cur.y === y) cur.end = x; else years.push({y, end: x, first: x}); });
+  const now = today().slice(0, 7);
+  const rows = years.map((Y, i) => { const base = i ? years[i - 1].end.rm : Y.first.rm, g = Y.end.rm - base;
+    return {Y, g, pc: base ? g / base * 100 : 0, part: Y.end.key.slice(5) !== '12' || Y.end.key === now}; }).reverse();
+  return `<div class="card"><div class="sec">Year by year <span class="tiny">RM</span></div>${rows.map(({Y, g, pc, part}) =>
+    `<div class="mrow"><span>${Y.y}${part ? ' <span class="muted small">so far</span>' : ''}</span><span class="row" style="gap:12px"><span class="v">${RM(Y.end.rm)}</span><span class="c ${g < 0 ? 'neg' : 'pos'}">${g < 0 ? '−' : '+'}${RM(Math.abs(g))}</span><span class="sh" style="min-width:44px">${(pc < 0 ? '−' : '+') + Math.abs(pc).toFixed(1)}%</span></span></div>`).join('')}
+    <div class="hint">${esc(years[0].y)} is counted from ${esc(years[0].first.label)}, the first record.</div></div>`;
 }
 
 /** Area + 2px line, end dot, hairline grid, crosshair + tooltip that snaps to the nearest month. */
 function drawWorthChart(pts) {
   const box = $('wChart'); if (!box || pts.length < 2) { if (box) box.innerHTML = ''; return; }
   const w = Math.max(240, box.clientWidth || 320), hgt = 190, padL = 4, padR = 46, padT = 12, padB = 22;
-  const vals = pts.map(p => p.rm), lo = Math.min(...vals), hi = Math.max(...vals);
+  const vals = pts.flatMap(p => [p.rm, p.plan]).filter(v => typeof v === 'number'), lo = Math.min(...vals), hi = Math.max(...vals);
   const span = hi - lo || hi * 0.1 || 1, step = niceStep(span / 3);
   const y0 = Math.floor((lo - span * 0.08) / step) * step, y1 = Math.ceil((hi + span * 0.08) / step) * step;
   const X = i => padL + (w - padL - padR) * i / (pts.length - 1), Y = v => padT + (hgt - padT - padB) * (1 - (v - y0) / (y1 - y0));
-  const line = pts.map((p, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(p.rm).toFixed(1)}`).join('');
+  const nA = pts.filter(p => p.rm != null).length, A = nA - 1;   // actual points come first, plan-only after
+  const line = pts.slice(0, nA).map((p, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(p.rm).toFixed(1)}`).join('');
+  const pl = pts.map((p, i) => (p.plan == null ? null : [X(i), Y(p.plan)])).filter(Boolean);
+  const planD = pl.length > 1 ? pl.map((q, i) => `${i ? 'L' : 'M'}${q[0].toFixed(1)},${q[1].toFixed(1)}`).join('') : '';
   let grid = '';
   for (let v = y0; v <= y1 + 1e-6; v += step) grid += `<line x1="${padL}" x2="${w - padR + 6}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)" stroke-width="1"/><text class="tick" x="${w - padR + 10}" y="${Y(v) + 4}">${v >= 1000 ? Math.round(v / 1000) + 'K' : Math.round(v)}</text>`;
   const lab = i => { const p = pts[i]; return p.label.slice(0, 3) + ' ' + p.key.slice(2, 4); };
+  const delta = i => (i && i < nA ? pts[i].rm - pts[i - 1].rm : null);
   const xi = [0, Math.round((pts.length - 1) / 2), pts.length - 1];
   const xt = xi.map((i, k) => `<text class="tick" x="${X(i)}" y="${hgt - 4}" text-anchor="${k === 0 ? 'start' : k === 2 ? 'end' : 'middle'}">${lab(i)}</text>`).join('');
   const L = pts.length - 1;
   box.innerHTML = `<svg viewBox="0 0 ${w} ${hgt}" role="img" aria-label="Net worth by month, ${esc(pts[0].label)} to ${esc(pts[L].label)}">
     ${grid}${xt}
-    <path d="${line}L${X(L)},${hgt - padB}L${X(0)},${hgt - padB}Z" fill="var(--chart)" opacity=".1"/>
+    <path d="${line}L${X(A)},${hgt - padB}L${X(0)},${hgt - padB}Z" fill="var(--chart)" opacity=".1"/>
+    ${planD ? `<path d="${planD}" fill="none" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="6 4"/>` : ''}
     <path d="${line}" fill="none" stroke="var(--chart)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
-    <circle cx="${X(L)}" cy="${Y(pts[L].rm)}" r="4" fill="var(--chart)" stroke="var(--card)" stroke-width="2"/>
+    <circle cx="${X(A)}" cy="${Y(pts[A].rm)}" r="4" fill="var(--chart)" stroke="var(--card)" stroke-width="2"/>
     <g id="wCross" style="display:none"><line id="wCl" y1="${padT}" y2="${hgt - padB}" stroke="var(--muted)" stroke-width="1"/><circle id="wCd" r="4.5" fill="var(--chart)" stroke="var(--card)" stroke-width="2"/></g>
   </svg><div class="ctip hidden" id="wTip"></div>`;
   const svg = box.querySelector('svg'), tip = $('wTip'), cross = $('wCross');
   const show = ev => {
     const r = svg.getBoundingClientRect(), px = (ev.clientX - r.left) * (w / r.width);
-    const i = Math.max(0, Math.min(L, Math.round((px - padL) / ((w - padL - padR) / L)))), p = pts[i], ch = i ? p.rm - pts[i - 1].rm : null;
-    cross.style.display = ''; $('wCl').setAttribute('x1', X(i)); $('wCl').setAttribute('x2', X(i)); $('wCd').setAttribute('cx', X(i)); $('wCd').setAttribute('cy', Y(p.rm));
-    tip.innerHTML = `${esc(p.label)}<br><b>${RM(p.rm)}</b>${ch == null ? '' : `<br>${ch < 0 ? '−' : '+'}${RM(Math.abs(ch))} on the month`}`;
+    const i = Math.max(0, Math.min(L, Math.round((px - padL) / ((w - padL - padR) / L)))), p = pts[i], ch = delta(i);
+    cross.style.display = ''; $('wCl').setAttribute('x1', X(i)); $('wCl').setAttribute('x2', X(i));
+    $('wCd').style.display = p.rm == null ? 'none' : ''; if (p.rm != null) { $('wCd').setAttribute('cx', X(i)); $('wCd').setAttribute('cy', Y(p.rm)); }
+    tip.innerHTML = `${esc(p.label)}${p.rm != null ? `<br><b>${RM(p.rm)}</b>` : ''}${ch == null ? '' : `<br>${ch < 0 ? '−' : '+'}${RM(Math.abs(ch))} on the month`}${p.plan != null ? `<br>Plan ${RM(p.plan)}` : ''}`;
     tip.classList.remove('hidden');
     const left = X(i) * r.width / w, half = tip.offsetWidth / 2;
     tip.style.left = Math.max(half, Math.min(r.width - half, left)) + 'px';
@@ -1540,6 +1652,7 @@ $('worthBody').addEventListener('click', e => {
   if (k === 'prev' && W.mi > 0) { W.mi--; W.draft = {}; }
   if (k === 'next' && W.mi < d.months.length - 1) { W.mi++; W.draft = {}; }
   if (k === 'all') W.showAll = !W.showAll;
+  if (k === 'acc') W.allAcc = !W.allAcc;
   if (k === 'copy') d.groups.forEach(g => g.rows.forEach(rw => { const key = g.name + '|' + rw.name;
     if (rw.input[W.mi] && rw.vals[W.mi] == null && !(key in W.draft) && rw.vals[W.mi - 1] != null) W.draft[key] = String(rw.vals[W.mi - 1]); }));
   if (k === 'save') return saveWorth();
