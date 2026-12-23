@@ -247,7 +247,8 @@ function addTripEntry(p) {
   if (L.tripNames.indexOf(trip) < 0) throw new Error('Pick a trip from the Travel tab.');
   if (!/^[A-Z]{3}$/.test(cur)) throw new Error('Currency must be a 3-letter code, e.g. SAR.');
   if (cur === 'EUR' && !(split || type === 'Settle')) throw new Error('Euro payments go to Transactions – choose "€ card / account".');
-  if (type === 'Adjust' || type === 'Settle' ? amt === 0 : !(amt > 0)) throw new Error('Enter the amount.');
+  if (type === 'Adjust' || type === 'Settle' ? amt === 0
+      : split && split.by === 'me' ? !(amt >= 0 && total > 0) : !(amt > 0)) throw new Error('Enter the amount.');
   if (moves && !(eur > 0)) throw new Error('Enter the € amount.');
   if (moves && L.accounts.indexOf(p.account) < 0) throw new Error('Pick the € account.');
   if (type === 'Spend' && !L.cats.some(c => c.name === p.cat)) throw new Error('Pick a category.');

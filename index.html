@@ -1619,7 +1619,8 @@ function spendHint(w, a) {
   if (sh.split) {
     const share = shareOf(sh, a), m = n => money(n, payCurOf(sh));
     if (!(a > 0)) return 'Enter the total bill.';
-    if (!(share > 0)) return 'Enter your share.';
+    if (String(sh.share).trim() === '' && sh.frac === 'custom') return 'Enter your share (0 if you paid it all for others).';
+    if (!(share >= 0) || (share === 0 && sh.by === 'other')) return 'Enter your share.';
     if (share > a + 0.001) return '<span style="color:var(--bad)">Your share is more than the total bill.</span>';
     const ev = payCurOf(sh) === 'EUR' ? null : eurOf(wallets(S.trip), payCurOf(sh), cents(share)), eq = ev != null ? ' ≈ ' + fmt(ev) : '';
     if (sh.by === 'other') return `Your share <b>${m(share)}</b>${eq} counts on the trip · nothing leaves your money until you settle up`;
@@ -1697,7 +1698,8 @@ async function saveSheet() {
     if (!sh.item.trim()) return toast('Enter what it was.', [], {err: true});
     if (!sh.cat) return toast('Pick a category.', [], {err: true});
     const share = shareOf(sh, a), by = sh.split ? sh.by : 'me', split = !!sh.split && (by === 'other' || share < a);
-    if (!(share > 0)) return toast('Enter your share.', [], {err: true});
+    if ((sh.split && sh.frac === 'custom' && String(sh.share).trim() === '') || !(share >= 0) || (share === 0 && by === 'other'))
+      return toast(by === 'other' ? 'Enter your share.' : 'Enter your share – 0 if you paid it all for others.', [], {err: true});
     if (share > a) return toast('Your share can’t be more than the total bill.', [], {err: true});
     if (sh.pay === 'EUR' && !split) {
       if (old && !(await dropEdited(old))) return;
