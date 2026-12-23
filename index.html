@@ -530,6 +530,8 @@ function setData(d) {
     if (q.local && q.local.tx) d.tx.push(Object.assign({}, q.local.tx, {pending: q.p.cid}));
     if (q.local && q.local.entry) d.tripLog.push(Object.assign({}, q.local.entry, {pending: q.p.cid}));
     if (q.local && q.local.transfer) (d.transfers = d.transfers || []).push(Object.assign({}, q.local.transfer, {pending: q.p.cid}));
+    ((q.local && q.local.entries) || []).forEach(x => d.tripLog.push(Object.assign({}, x, {pending: q.p.cid})));
+    ((q.local && q.local.txs) || []).forEach(x => d.tx.push(Object.assign({}, x, {pending: q.p.cid})));
   });
   Object.values(inflight).forEach(t => { if (!d.tx.some(x => x.cid === t.cid)) d.tx.push(t); });   // still on its way
   if (!S.f) { resetForm(); pickDefaultMonth(); }
@@ -583,6 +585,8 @@ async function send(action, p, local) {
     if (local.tx) S.data.tx.push(Object.assign({}, local.tx, {pending: p.cid}));
     if (local.entry) S.data.tripLog.push(Object.assign({}, local.entry, {pending: p.cid}));
     if (local.transfer) (S.data.transfers = S.data.transfers || []).push(Object.assign({}, local.transfer, {pending: p.cid}));
+    (local.entries || []).forEach(x => S.data.tripLog.push(Object.assign({}, x, {pending: p.cid})));
+    (local.txs || []).forEach(x => S.data.tx.push(Object.assign({}, x, {pending: p.cid})));
     S.offline = true; renderOffline();
     return {queued: true};
   }
@@ -621,6 +625,7 @@ function usage(days) {
 function lastUse(pred) { for (let i = S.data.tx.length - 1; i >= 0; i--) if (pred(S.data.tx[i])) return S.data.tx[i]; return null; }
 const tripByName = n => S.data.trips.find(t => t.name === n);
 function activeTrip(iso) { const t = S.data.trips.find(t => t.start && t.end && iso >= t.start && iso <= t.end); return t ? t.name : ''; }
+const isSplitPart = t => /^Split:/.test(t.notes || '') && /\bref \w+/.test(t.notes || '');
 const isLinked = t => /Trip Log|^Transfer\b/.test(t.notes || '') && /\bref \w+/.test(t.notes || '');
 const expenseCats = () => {
   const rec = recurringSet(), u = usage(120);
@@ -1049,11 +1054,12 @@ function byDay(rows, render, total) {
 }
 function txRow(t) {
   const key = 'tx' + (t.row || t.pending || t.cid), open = S.open === key && !t.saving;
-  const sub = [esc(t.cat), esc(t.account)].join(' · ') + (t.saving ? ' · <span class="pend">saving…</span>' : t.pending ? ' · <span class="pend">waiting to sync</span>' : '');
+  const sub = [esc(t.cat), esc(t.account)].join(' · ') + (isSplitPart(t) ? ' · my share' : '') + (t.saving ? ' · <span class="pend">saving…</span>' : t.pending ? ' · <span class="pend">waiting to sync</span>' : '');
   let more = '';
   if (open) {
     more = `<div class="more">${t.trip ? 'Trip: ' + esc(t.trip) + '<br>' : ''}${t.topup > 0 ? `Swile ${fmt(t.swile)} + BP ${fmt(t.topup)}<br>` : ''}${t.notes ? esc(t.notes) : ''}
       <div class="row">${t.pending ? `<button class="btn small" data-unq="${esc(t.pending)}" style="color:var(--bad)">Remove</button>`
+        : isSplitPart(t) ? '<span>My share of a split bill – change it in Trips.</span>'
         : isLinked(t) ? (/^Transfer\b/.test(t.notes) ? '<span>Part of a transfer – delete it under Accounts in Month.</span>' : '<span>Exchange from a trip wallet – change it in Trips.</span>')
         : S.confirm === key ? `<button class="btn small danger" data-deltx="${t.row}">Delete</button><button class="btn small" data-act="cancel">Cancel</button>`
         : `<button class="btn small" data-edit="${t.row}">Edit</button><button class="btn small" data-dup="${t.row}">Log again</button><button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
@@ -1065,18 +1071,22 @@ function txRow(t) {
 /* ======================================================================
    TRIPS – wallets
    ====================================================================== */
+const viaSplitwise = e => e.type === 'Spend' && e.account === 'Splitwise';
+const money = (n, cur) => cur === 'EUR' ? fmt(n) : fmtC(n, cur);
+/** Cash wallets: only lines that move the cash (not € lines, not bills someone else paid, not settle-ups). */
 function wallets(trip) {
   const map = {};
-  S.data.tripLog.filter(e => e.trip === trip).forEach(e => {
-    const w = map[e.cur] || (map[e.cur] = {cur: e.cur, bought: 0, paid: 0, spent: 0, adjust: 0, reconv: 0, back: 0});
+  S.data.tripLog.filter(e => e.trip === trip && e.cur !== 'EUR' && !viaSplitwise(e) && e.type !== 'Settle').forEach(e => {
+    const w = map[e.cur] || (map[e.cur] = {cur: e.cur, bought: 0, paid: 0, spent: 0, adjust: 0, reconv: 0, back: 0, lent: 0});
     const c = cents(e.amount), ce = cents(e.eur);
     if (e.type === 'Exchange') { w.bought += c; w.paid += ce; }
     else if (e.type === 'Spend') w.spent += c;
     else if (e.type === 'Adjust') w.adjust += c;
+    else if (e.type === 'Lent') w.lent += c;
     else if (e.type === 'Reconvert') { w.reconv += c; w.back += ce; }
   });
   return Object.values(map).map(w => {
-    w.balance = w.bought - w.spent - w.adjust - w.reconv;            // local cents
+    w.balance = w.bought - w.spent - w.adjust - w.reconv - w.lent;   // local cents
     w.rate = w.paid ? w.bought / w.paid : 0;                         // local per €
     w.toEur = c => w.rate ? c / w.rate / 100 : 0;                    // local cents → €
     w.loss = w.reconv ? w.toEur(w.reconv) - w.back / 100 : 0;        // € lost on reconversion
@@ -1085,28 +1095,56 @@ function wallets(trip) {
   }).sort((a, b) => a.cur < b.cur ? -1 : 1);
 }
 
+/** € value of local cents: € as is, other currencies at the trip wallet's average rate (null if none). */
+const eurOf = (ws, cur, c) => { if (cur === 'EUR') return c / 100; const w = ws.find(x => x.cur === cur); return w && w.rate ? w.toEur(c) : null; };
+/** Splitwise per currency: bal > 0 friends owe you, < 0 you owe (cents). */
+function ledgers(trip, ws) {
+  const map = {};
+  S.data.tripLog.filter(e => e.trip === trip && (e.type === 'Lent' || e.type === 'Settle' || viaSplitwise(e))).forEach(e => {
+    const l = map[e.cur] || (map[e.cur] = {cur: e.cur, lent: 0, owe: 0, settled: 0});
+    const c = cents(e.amount);
+    if (e.type === 'Lent') l.lent += c; else if (e.type === 'Settle') l.settled += c; else l.owe += c;
+  });
+  return Object.values(map).map(l => { l.bal = l.lent - l.owe - l.settled; l.eur = eurOf(ws, l.cur, l.bal); return l; })
+    .sort((a, b) => a.cur < b.cur ? -1 : 1);
+}
+const acctCur = name => (transferAccounts().find(a => a.name === name) || {}).cur || 'EUR';
+/** € that a settle-up moved: € accounts → what arrived/left; others → the € value on its Travel line. */
+function settleEur(e) {
+  if (acctCur(e.account) === 'EUR') return e.eur;
+  const t = e.ref && S.data.tx.find(x => x.cat === 'Travel' && (x.notes || '').indexOf('ref ' + e.ref) >= 0);
+  return t ? Math.abs(t.amount) : 0;
+}
+
 function tripStats(t) {
-  const ws = wallets(t.name), tx = S.data.tx.filter(x => x.trip === t.name);
+  const ws = wallets(t.name), ls = ledgers(t.name, ws), tx = S.data.tx.filter(x => x.trip === t.name);
   const card = tx.filter(x => !isLinked(x)), linkedNet = tx.filter(isLinked).reduce((s, x) => s + x.amount, 0);
   const cashLeft = ws.reduce((s, w) => s + w.toEur(w.balance), 0);
+  const owed = ls.reduce((s, l) => s + (l.eur || 0), 0);                // € with friends (+) / owed by you (−)
   const totalOut = card.reduce((s, x) => s + x.amount, 0) + linkedNet;   // what the Travel tab counts
-  const spent = totalOut - cashLeft;                                     // actually spent
+  const spent = totalOut - cashLeft - owed;                              // actually spent
   // per category (€)
   const cats = {};
   const add = (k, v) => cats[k] = (cats[k] || 0) + v;
   card.forEach(x => add(x.cat, x.amount));
   S.data.tripLog.filter(e => e.trip === t.name).forEach(e => {
-    const w = ws.find(w => w.cur === e.cur); if (!w) return;
-    if (e.type === 'Spend') add(e.cat || 'Other', w.toEur(cents(e.amount)));
-    if (e.type === 'Adjust') add('Cash count difference', w.toEur(cents(e.amount)));
+    if (e.type === 'Spend' || e.type === 'Adjust') {
+      const v = eurOf(ws, e.cur, cents(e.amount));
+      if (v != null) add(e.type === 'Spend' ? e.cat || 'Other' : 'Cash count difference', v);
+    }
+    if (e.type === 'Settle') {
+      const R = settleEur(e), X = eurOf(ws, e.cur, cents(Math.abs(e.amount)));
+      if (X == null) add('Settled via Splitwise', e.amount > 0 ? -R : R);
+      else add('Splitwise exchange difference', e.amount > 0 ? X - R : R - X);
+    }
   });
   const loss = ws.reduce((s, w) => s + w.loss, 0);
   if (Math.abs(loss) >= 0.005) add('Exchange loss (reconversion)', loss);
   // during-trip spending per day
   let during = card.filter(x => t.start && x.date >= t.start && x.date <= t.end).reduce((s, x) => s + x.amount, 0);
   S.data.tripLog.filter(e => e.trip === t.name && (e.type === 'Spend' || e.type === 'Adjust') && e.date >= t.start && e.date <= t.end)
-    .forEach(e => { const w = ws.find(w => w.cur === e.cur); if (w) during += w.toEur(cents(e.amount)); });
-  return {ws, card, spent, cashLeft, totalOut, cats, during, loss};
+    .forEach(e => { const v = eurOf(ws, e.cur, cents(e.amount)); if (v != null) during += v; });
+  return {ws, ls, card, spent, cashLeft, owed, totalOut, cats, during, loss};
 }
 
 function tripStatus(t) {
@@ -1125,7 +1163,8 @@ function renderTrips() {
   if (!trips.length) { $('tripsBody').innerHTML = '<div class="card empty">No trips yet – add one on the Travel tab of your sheet (name, dates, budget).</div>'; return; }
   $('tripsBody').innerHTML = trips.map(t => {
     const s = tripStatus(t), st = tripStats(t);
-    const cash = st.ws.filter(w => w.balance).map(w => fmtC(w.balance / 100, w.cur)).join(' · ');
+    const cash = st.ws.filter(w => w.balance).map(w => fmtC(w.balance / 100, w.cur)).join(' · ')
+      + st.ls.filter(l => l.bal).map(l => ` · ${l.bal > 0 ? 'owed to you' : 'you owe'} ${money(Math.abs(l.bal) / 100, l.cur)}`).join('');
     return `<button class="card" data-opentrip="${esc(t.name)}" style="width:100%;text-align:left;display:block">
       <div class="row"><b style="font-size:17px">${esc(t.name)}</b>${s.label ? `<span class="badge ${s.on ? 'on' : ''}">${s.label}</span>` : ''}</div>
       <div class="muted small">${esc(t.dates)}</div>
@@ -1167,6 +1206,8 @@ function renderTripDetail(t) {
   h += st.ws.length ? st.ws.map(w => walletCard(w)).join('') :
     `<div class="card"><div class="sec">Cash wallets</div><div class="small muted">When you change euros into local cash, tap <b>Exchange</b>. Spend from that cash with <b>Spend</b>, and at the end bring what's left back with <b>Reconvert</b> – the wallet then closes at exactly 0.00.</div></div>`;
 
+  if (st.ls.length) h += splitCard(st.ls);
+
   // categories
   const cats = Object.entries(st.cats).filter(([, v]) => Math.abs(v) >= 0.005).sort((a, b) => b[1] - a[1]);
   if (cats.length) {
@@ -1184,6 +1225,18 @@ function renderTripDetail(t) {
   $('tripsBody').innerHTML = h;
 }
 
+function splitCard(ls) {
+  return `<div class="card"><div class="sec">Splitwise <span class="tiny">shared bills on this trip</span></div>${ls.map(l => {
+    const f = c => money(c / 100, l.cur), eq = l.eur == null ? ' · € value once settled' : l.cur === 'EUR' ? '' : ' ≈ ' + fmt(Math.abs(l.eur));
+    const parts = [l.lent ? 'you paid for others ' + f(l.lent) : '', l.owe ? 'others paid for you ' + f(l.owe) : '',
+      l.settled ? 'settled ' + f(Math.abs(l.settled)) : ''].filter(Boolean).join(' · ');
+    return `<div class="row" style="align-items:baseline;margin-top:4px"><span>${l.bal > 0 ? 'Friends owe you' : l.bal < 0 ? 'You owe' : esc(l.cur) + ' · all settled ✓'}</span>
+        ${l.bal ? `<span class="num"><b class="${l.bal > 0 ? 'pos' : ''}">${f(Math.abs(l.bal))}</b><small class="muted">${eq}</small></span>` : ''}</div>
+      <div class="tiny muted" style="margin-top:2px">${parts}</div>
+      ${l.bal ? `<button class="btn small" data-sheet="settle" data-cur="${esc(l.cur)}" style="margin:10px 0 4px">Settle up ${esc(l.cur)}</button>` : ''}`;
+  }).join('<div class="sep"></div>')}</div>`;
+}
+
 function walletCard(w) {
   const cur = w.cur, f = c => fmtC(c / 100, cur);
   return `<div class="card wallet ${w.closed ? 'closed' : ''}">
@@ -1193,6 +1246,7 @@ function walletCard(w) {
     <div class="kv"><span>Bought</span><span class="num">${f(w.bought)} for ${fmt(w.paid / 100)}</span></div>
     <div class="kv"><span>Average rate</span><span class="num">1 € = ${w.rate ? w.rate.toFixed(4) : '—'} ${esc(cur)}</span></div>
     <div class="kv"><span>Spent</span><span class="num">${f(w.spent)} ≈ ${fmt(w.toEur(w.spent))}</span></div>
+    ${w.lent ? `<div class="kv"><span>Paid for others (Splitwise)</span><span class="num">${f(w.lent)} ≈ ${fmt(w.toEur(w.lent))}</span></div>` : ''}
     ${w.adjust ? `<div class="kv"><span>Cash count difference</span><span class="num">${f(w.adjust)} ≈ ${fmt(w.toEur(w.adjust))}</span></div>` : ''}
     ${w.reconv ? `<div class="kv"><span>Reconverted</span><span class="num">${f(w.reconv)} → ${fmt(w.back / 100)}</span></div>
       <div class="kv"><span>Exchange ${w.loss >= 0 ? 'loss' : 'gain'}</span><span class="num">${fmt(Math.abs(w.loss))}</span></div>` : ''}
@@ -1201,19 +1255,32 @@ function walletCard(w) {
   </div>`;
 }
 
+/** Saved together with other lines (split bill, settle-up): deleted together, no one-tap restore. */
+const tlGroup = e => e.type === 'Lent' || e.type === 'Settle' || /^Split:/.test(e.notes || '') || (!!e.ref && S.data.tripLog.filter(x => x.ref === e.ref).length > 1);
 function tlRow(e, ws) {
   const key = 'tl' + (e.row || e.pending), open = S.open === key, w = ws.find(w => w.cur === e.cur);
   let title = esc(e.item), sub = '', amt = '', small = '', av = avatar(e.cat || e.item);
-  if (e.type === 'Spend') { sub = `${esc(e.cat)} · ${esc(e.cur)} cash`; amt = fmtC(e.amount, e.cur); small = w ? '≈ ' + fmt(w.toEur(cents(e.amount))) : ''; }
+  if (e.type === 'Spend') {
+    const v = eurOf(ws, e.cur, cents(e.amount));
+    sub = esc(e.cat) + (viaSplitwise(e) ? ' · paid by someone else' : ` · ${esc(e.cur)} cash`) + (/^Split:/.test(e.notes || '') ? ' · my share' : '');
+    amt = money(e.amount, e.cur); small = e.cur === 'EUR' ? (viaSplitwise(e) ? 'you owe it' : '') : v != null ? '≈ ' + fmt(v) : '';
+  }
+  if (e.type === 'Lent') { av = avatar('Splitwise', '÷'); sub = (e.cur === 'EUR' ? `paid from ${esc(e.account)}` : `${esc(e.cur)} cash`) + ' · friends owe it back';
+    amt = money(e.amount, e.cur); const v = eurOf(ws, e.cur, cents(e.amount)); small = e.cur !== 'EUR' && v != null ? '≈ ' + fmt(v) : ''; }
+  if (e.type === 'Settle') { const inn = e.amount > 0; title = inn ? 'Friends paid you back' : 'You paid your share'; av = avatar('Splitwise', inn ? I.back : I.swap);
+    sub = `${inn ? 'into' : 'from'} ${esc(e.account)} · Splitwise`; amt = money(Math.abs(e.amount), e.cur);
+    small = (inn ? '<span class="pos">+' : '−') + fmtAny(e.eur, acctCur(e.account)) + (inn ? '</span>' : ''); }
   if (e.type === 'Exchange') { title = `Exchanged € → ${esc(e.cur)}`; av = avatar('Travel', I.swap); sub = `from ${esc(e.account)} · 1 € = ${(e.amount / e.eur).toFixed(4)}`; amt = `<span class="pos">+${fmtC(e.amount, e.cur)}</span>`; small = '−' + fmt(e.eur); }
   if (e.type === 'Reconvert') { title = `Reconverted ${esc(e.cur)} → €`; av = avatar('Travel', I.back); sub = `to ${esc(e.account)} · 1 € = ${(e.amount / e.eur).toFixed(4)}`; amt = '−' + fmtC(e.amount, e.cur); small = '<span class="pos">+' + fmt(e.eur) + '</span>'; }
   if (e.type === 'Adjust') { av = avatar('Adjust', '±'); sub = `${e.amount > 0 ? 'Missing' : 'Extra'} ${esc(e.cur)} cash`; amt = fmtC(e.amount, e.cur); small = w ? '≈ ' + fmt(w.toEur(cents(e.amount))) : ''; }
   if (e.pending) sub += ' · <span class="pend">waiting to sync</span>';
   let more = '';
   if (open) {
+    const grp = tlGroup(e);
     more = `<div class="more">${e.notes ? esc(e.notes) + '<br>' : ''}${e.type === 'Exchange' || e.type === 'Reconvert' ? 'Also in Transactions as Travel (' + (e.type === 'Exchange' ? '+' : '−') + fmt(e.eur) + ').' : ''}
+      ${grp ? 'Deleting removes the whole split bill / settle-up, with its Transactions lines.' : ''}
       <div class="row">${e.pending ? `<button class="btn small" data-unq="${esc(e.pending)}" style="color:var(--bad)">Remove</button>`
-        : S.confirm === key ? `<button class="btn small danger" data-deltl="${e.row}">Delete</button><button class="btn small" data-act="cancel">Cancel</button>`
+        : S.confirm === key ? `<button class="btn small danger" data-deltl="${e.row}">Delete${grp ? ' all' : ''}</button><button class="btn small" data-act="cancel">Cancel</button>`
         : `<button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
   }
   return `<div class="li" data-open="${key}"><div class="row">${av}<div class="mid"><div class="t">${title}</div><div class="s">${sub}</div></div>
@@ -1308,7 +1375,12 @@ function openSheet(kind, extra) {
   const t = tripByName(S.trip), ws = wallets(t.name);
   const withCash = ws.filter(w => w.balance > 0);
   const sh = {kind, date: today(), notes: '', item: '', amount: '', eur: '', cat: null};
-  if (kind === 'spend') { sh.pay = withCash.length ? withCash[0].cur : 'EUR'; sh.account = S.data.lists.accounts[0]; }
+  if (kind === 'spend') { sh.pay = withCash.length ? withCash[0].cur : 'EUR'; sh.account = S.data.lists.accounts[0]; sh.split = ''; sh.by = 'me'; sh.frac = '0.5'; sh.share = ''; }
+  if (kind === 'settle') {
+    const l = ledgers(t.name, ws).find(x => x.cur === extra) || {bal: 0};
+    const src = S.data.tripLog.find(e => e.trip === t.name && e.cur === extra && e.account && (e.type === 'Exchange' || e.type === 'Lent'));
+    Object.assign(sh, {cur: extra, dir: l.bal >= 0 ? 'in' : 'out', amount: (Math.abs(l.bal) / 100).toFixed(2), received: '', to: (src && src.account) || S.data.lists.accounts[0]});
+  }
   if (kind === 'exchange') { sh.cur = ws.length ? ws[0].cur : 'SAR'; sh.account = S.data.lists.accounts[0]; }
   if (kind === 'reconvert') { const w = withCash[0]; sh.cur = w.cur; sh.amount = (w.balance / 100).toFixed(2); sh.account = S.data.lists.accounts[0]; }
   if (kind === 'count') { sh.cur = extra; sh.actual = ''; }
@@ -1324,6 +1396,9 @@ function closeSheet() { hideSheet(); if (H().m === 'sheet') history.back(); }
 function renderSheet() {
   const sh = S.sh, L = S.data.lists, tr = sh.kind === 'transfer';
   const t = tr ? null : tripByName(S.trip), ws = tr ? [] : wallets(t.name);
+  const ls = tr ? [] : ledgers(t.name, ws);
+  if (sh.kind === 'spend' && !(sh.split && sh.by === 'other') && sh.pay !== 'EUR' && !ws.some(x => x.cur === sh.pay && x.balance > 0))
+    sh.pay = (ws.find(x => x.balance > 0) || {cur: 'EUR'}).cur;
   const w = ws.find(x => x.cur === (sh.pay || sh.cur));
   const acctOpts = () => `<div class="opts c3">${L.accounts.map(a => `<button class="opt ${sh.account === a ? 'on' : ''}" data-k="account" data-v="${esc(a)}">${esc(a)}</button>`).join('')}</div>`;
   const dateNotes = `<div class="grid2"><div><div class="lbl">Date</div><input type="date" data-in="date" value="${sh.date}"></div>
@@ -1332,18 +1407,41 @@ function renderSheet() {
   if (tr) h += transferForm(dateNotes);
 
   if (sh.kind === 'spend') {
-    const cur = sh.pay === 'EUR' ? '€' : sh.pay, a = parseAmt(sh.amount);
+    const cur = sh.pay === 'EUR' ? '€' : sh.pay, a = parseAmt(sh.amount), other = sh.split && sh.by === 'other';
+    const seg = (k, list) => `<div class="seg">${list.map(([v, l]) => `<button data-k="${k}" data-v="${v}" class="${(sh[k] || '') === v ? 'on' : ''}">${l}</button>`).join('')}</div>`;
+    const payOpts = other
+      ? [...new Set(ws.map(x => x.cur).concat(ls.map(l => l.cur)))].filter(c => c !== 'EUR').concat('EUR')
+          .map(c => `<button class="opt ${sh.pay === c ? 'on' : ''}" data-k="pay" data-v="${c}">${c === 'EUR' ? '€' : c}</button>`).join('')
+      : ws.filter(x => x.balance > 0).map(x => `<button class="opt ${sh.pay === x.cur ? 'on' : ''}" data-k="pay" data-v="${x.cur}">${x.cur} cash<small>${fmtC(x.balance / 100, x.cur)} left</small></button>`).join('')
+        + `<button class="opt ${sh.pay === 'EUR' ? 'on' : ''}" data-k="pay" data-v="EUR">€ card / account<small>goes to Transactions</small></button>`;
     h += `<h2>Spend</h2><div class="muted small">${esc(t.name)}</div>
-      <div class="lbl">Paid with</div>
-      <div class="opts">${ws.filter(x => x.balance > 0).map(x => `<button class="opt ${sh.pay === x.cur ? 'on' : ''}" data-k="pay" data-v="${x.cur}">${x.cur} cash<small>${fmtC(x.balance / 100, x.cur)} left</small></button>`).join('')}
-        <button class="opt ${sh.pay === 'EUR' ? 'on' : ''}" data-k="pay" data-v="EUR">€ card / account<small>goes to Transactions</small></button></div>
-      <div class="lbl">Amount</div>
+      <div style="margin-top:14px">${seg('split', [['', 'Just me'], ['1', 'Split the bill']])}</div>
+      ${sh.split ? `<div class="lbl">Who paid?</div>${seg('by', [['me', 'I paid'], ['other', 'Someone else']])}
+        <div class="lbl">My share</div>${seg('frac', [['0.5', '½'], ['0.333333', '⅓'], ['0.25', '¼'], ['custom', 'Custom']])}
+        ${sh.frac === 'custom' ? `<input data-in="share" inputmode="decimal" placeholder="My share (${esc(cur)})" value="${esc(sh.share)}" style="margin-top:8px">` : ''}` : ''}
+      <div class="lbl">${other ? 'Currency' : 'Paid with'}</div>
+      <div class="opts">${payOpts}</div>
+      <div class="lbl">${sh.split ? 'Total bill' : 'Amount'}</div>
       <div class="amount sm"><span class="cur">${esc(cur)}</span><input data-in="amount" inputmode="decimal" placeholder="0.00" value="${esc(sh.amount)}"></div>
       <div class="hint" id="shHint">${spendHint(w, a)}</div>
       <div class="lbl">What was it?</div><input data-in="item" value="${esc(sh.item)}" placeholder="e.g. Dinner, taxi, souvenirs">
       <div class="lbl">Category</div>
       <div class="opts">${expenseCats().map(c => `<button class="opt ${sh.cat === c.name ? 'on' : ''}" data-k="cat" data-v="${esc(c.name)}">${esc(c.name)}</button>`).join('')}</div>
-      ${sh.pay === 'EUR' ? '<div class="lbl">Account</div>' + acctOpts() : ''}
+      ${sh.pay === 'EUR' && !other ? '<div class="lbl">Account</div>' + acctOpts() : ''}
+      ${dateNotes}`;
+  }
+  if (sh.kind === 'settle') {
+    const A = transferAccounts(), acc = settleAcct(), l = ls.find(x => x.cur === sh.cur) || {bal: 0}, inn = sh.dir === 'in';
+    const sym = c => c === 'EUR' ? '€' : c === 'MYR' ? 'RM' : c;
+    const opts = [...new Set(A.map(x => x.cur))].map(c => `<optgroup label="${c === 'EUR' ? '€ accounts' : esc(c) + ' accounts'}">${A.filter(x => x.cur === c)
+      .map(x => `<option value="${esc(x.name)}" ${x.name === acc.name ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</optgroup>`).join('');
+    h += `<h2>Settle up · ${esc(sh.cur)}</h2><div class="muted small">${esc(t.name)} · ${inn ? 'friends owe you' : 'you owe'} ${money(Math.abs(l.bal) / 100, sh.cur)}</div>
+      <div class="lbl">${inn ? 'Paid back to you' : 'You pay'}</div>
+      <div class="amount sm"><span class="cur">${sym(sh.cur)}</span><input data-in="amount" inputmode="decimal" value="${esc(sh.amount)}"></div>
+      <div class="lbl">${inn ? 'Received in' : 'Paid from'}</div><select data-sel="to">${opts}</select>
+      ${acc.cur === sh.cur ? '' : `<div class="lbl">${inn ? 'Amount that arrived' : 'Amount that left'} (${esc(acc.cur)})</div>
+        <div class="amount sm"><span class="cur">${sym(acc.cur)}</span><input data-in="received" inputmode="decimal" placeholder="0.00" value="${esc(sh.received)}"></div>`}
+      <div class="hint" id="shHint">${settleHint()}</div>
       ${dateNotes}`;
   }
   if (sh.kind === 'exchange') {
@@ -1384,7 +1482,32 @@ function renderSheet() {
   $('sheetPanel').innerHTML = h;
 }
 
+const settleAcct = () => { const A = transferAccounts(); return A.find(x => x.name === S.sh.to) || A[0]; };
+function settleHint() {
+  const sh = S.sh, t = tripByName(S.trip), l = ledgers(t.name, wallets(t.name)).find(x => x.cur === sh.cur) || {bal: 0}, acc = settleAcct();
+  const open = Math.abs(l.bal) / 100, a = parseAmt(sh.amount), r = acc.cur === sh.cur ? a : parseAmt(sh.received);
+  if (a > open + 0.001) return `<span style="color:var(--bad)">Only ${money(open, sh.cur)} to settle.</span>`;
+  const parts = [];
+  if (a > 0 && r > 0 && acc.cur !== sh.cur) parts.push(`1 ${esc(sh.cur)} = <b>${(r / a).toFixed(4)} ${esc(acc.cur)}</b>`);
+  if (a > 0) parts.push(open - a < 0.005 ? 'all settled ✓' : money(open - a, sh.cur) + ' still open');
+  parts.push(acc.cur === 'EUR' ? `${esc(acc.name)} ${sh.dir === 'in' ? 'goes up' : 'goes down'}; the trip’s Travel cost is corrected`
+    : `${esc(acc.name)} is updated in Net Worth`);
+  return parts.join(' · ');
+}
+const shareOf = (sh, total) => !sh.split ? total : sh.frac === 'custom' ? r2(parseAmt(sh.share)) : r2(total * Number(sh.frac));
 function spendHint(w, a) {
+  const sh = S.sh;
+  if (sh.split) {
+    const share = shareOf(sh, a), m = n => money(n, sh.pay);
+    if (!(a > 0)) return 'Enter the total bill.';
+    if (!(share > 0)) return 'Enter your share.';
+    if (share > a + 0.001) return '<span style="color:var(--bad)">Your share is more than the total bill.</span>';
+    const eq = w && sh.pay !== 'EUR' ? ' ≈ ' + fmt(w.toEur(cents(share))) : '';
+    if (sh.by === 'other') return `Your share <b>${m(share)}</b>${eq} counts on the trip · you owe it via Splitwise`;
+    let h = `Your share <b>${m(share)}</b>${eq} · <b>${m(r2(a - share))}</b> owed back to you via Splitwise`;
+    if (sh.pay !== 'EUR' && w) { const after = w.balance - cents(a); h += after < 0 ? ` · <span style="color:var(--bad)">only ${fmtC(w.balance / 100, w.cur)} in the wallet</span>` : ` · wallet after: ${fmtC(after / 100, w.cur)}`; }
+    return h;
+  }
   if (S.sh.pay === 'EUR') return 'Paid in € (or charged to your card) – saved to Transactions, tagged to this trip.';
   if (!w) return '';
   const after = w.balance - cents(a);
@@ -1406,21 +1529,68 @@ function countHint(w, actual) {
     : `<b>${fmtC(-diff / 100, w.cur)} extra</b> – will be logged so the balance matches.`;
 }
 
+/** What the script will write, shown at once if the entry has to wait for a connection. */
+function localTrip(p) {
+  const E = [], T = [], acc0 = S.data.lists.accounts[0];
+  const ent = o => E.push(Object.assign({row: null, eur: 0, account: '', ref: '', cat: '', date: p.date, trip: p.trip, cur: p.cur, notes: p.notes || ''}, o));
+  const tx = o => T.push(Object.assign({row: null, swile: 0, topup: 0, date: p.date, trip: p.trip, notes: 'Trip Log · ref pending'}, o));
+  const lent = p.split && p.split.by === 'me' ? r2(p.split.total - p.amount) : 0;
+  if (p.type === 'Exchange' || p.type === 'Reconvert') {
+    ent({type: p.type, item: p.type === 'Exchange' ? 'Exchange € → ' + p.cur : 'Reconvert ' + p.cur + ' → €', amount: p.amount, eur: p.eur, account: p.account});
+    tx({cat: 'Travel', item: (p.type === 'Exchange' ? 'Exchange € → ' : 'Reconvert ') + p.amount.toFixed(2) + ' ' + p.cur + (p.type === 'Reconvert' ? ' → €' : ''), amount: p.type === 'Exchange' ? p.eur : -p.eur, account: p.account});
+  } else if (p.type === 'Spend' && p.split && p.split.by === 'other') ent({type: 'Spend', item: p.item, cat: p.cat, amount: p.amount, account: 'Splitwise', notes: 'Split: paid by someone else'});
+  else if (p.type === 'Spend' && p.cur === 'EUR') {
+    tx({cat: p.cat, item: p.item, amount: p.amount, account: p.account, notes: 'Split: my share'});
+    if (lent > 0) { ent({type: 'Lent', item: 'Lent · ' + p.item, amount: lent, eur: lent, account: p.account}); tx({cat: 'Travel', item: 'Lent via Splitwise · ' + p.item, amount: lent, account: p.account}); }
+  } else if (p.type === 'Spend') {
+    ent({type: 'Spend', item: p.item, cat: p.cat, amount: p.amount, notes: p.split ? 'Split: my share' : p.notes || ''});
+    if (lent > 0) ent({type: 'Lent', item: 'Lent · ' + p.item, amount: lent});
+  } else if (p.type === 'Settle') {
+    const inn = p.amount > 0;
+    ent({type: 'Settle', item: inn ? 'Splitwise settle-up received' : 'Splitwise settle-up paid', amount: p.amount, eur: p.received, account: p.account});
+    if (acctCur(p.account) === 'EUR') tx({cat: 'Travel', item: 'Splitwise settle-up', amount: inn ? -p.received : p.received, account: p.account});
+    else { tx({cat: 'Travel', item: 'Splitwise settle-up → ' + p.account, amount: inn ? -p.eur : p.eur, account: acc0});
+      tx({cat: 'Transfer to MYR', item: 'Splitwise settle-up → ' + p.account, amount: inn ? p.eur : -p.eur, account: acc0, trip: ''}); }
+  } else ent({type: p.type, item: p.item || 'Cash count difference', amount: p.amount});
+  return {entries: E, txs: T};
+}
+
 async function saveSheet() {
   if (S.sh.kind === 'transfer') return saveTransfer();
   const sh = S.sh, t = tripByName(S.trip), ws = wallets(t.name), w = ws.find(x => x.cur === (sh.pay || sh.cur));
   const a = r2(parseAmt(sh.amount)), e = r2(parseAmt(sh.eur));
   let action, p, local;
   if (sh.kind === 'spend') {
-    if (!(a > 0)) return toast('Enter the amount.', [], {err: true});
+    if (!(a > 0)) return toast(sh.split ? 'Enter the total bill.' : 'Enter the amount.', [], {err: true});
     if (!sh.item.trim()) return toast('Enter what it was.', [], {err: true});
     if (!sh.cat) return toast('Pick a category.', [], {err: true});
-    if (sh.pay === 'EUR') {
+    const share = shareOf(sh, a), by = sh.split ? sh.by : 'me', split = !!sh.split && (by === 'other' || share < a);
+    if (!(share > 0)) return toast('Enter your share.', [], {err: true});
+    if (share > a) return toast('Your share can’t be more than the total bill.', [], {err: true});
+    if (sh.pay === 'EUR' && !split) {
       closeSheet();
       return addTxFlow({date: sh.date, cat: sh.cat, item: sh.item.trim(), amount: a, account: sh.account, trip: t.name, notes: sh.notes.trim()});
     }
-    if (w && cents(a) > w.balance) return toast(`Only ${fmtC(w.balance / 100, w.cur)} left in the wallet.`, [], {err: true});
-    action = 'addTripEntry'; p = {date: sh.date, trip: t.name, type: 'Spend', cur: sh.pay, amount: a, item: sh.item.trim(), cat: sh.cat, notes: sh.notes.trim()};
+    if (sh.pay !== 'EUR' && by === 'me' && w && cents(a) > w.balance) return toast(`Only ${fmtC(w.balance / 100, w.cur)} left in the wallet.`, [], {err: true});
+    action = 'addTripEntry'; p = {date: sh.date, trip: t.name, type: 'Spend', cur: sh.pay, amount: share, item: sh.item.trim(), cat: sh.cat, notes: sh.notes.trim(),
+      account: sh.pay === 'EUR' && by === 'me' ? sh.account : ''};
+    if (split) p.split = {total: a, by};
+  }
+  if (sh.kind === 'settle') {
+    const acc = settleAcct(), l = ledgers(t.name, ws).find(x => x.cur === sh.cur), open = Math.abs(l ? l.bal : 0) / 100;
+    if (!(a > 0)) return toast('Enter the amount.', [], {err: true});
+    if (a > open + 0.001) return toast(`Only ${money(open, sh.cur)} to settle.`, [], {err: true});
+    const r = acc.cur === sh.cur ? a : r2(parseAmt(sh.received));
+    if (!(r > 0)) return toast(`Enter the amount in ${esc(acc.name)}.`, [], {err: true});
+    let x = r;   // € value
+    if (acc.cur !== 'EUR') {
+      x = eurOf(ws, sh.cur, cents(a));
+      const rate = (S.data.netWorth || {}).rate;
+      if (x == null && acc.cur === 'MYR' && rate) x = r / rate;
+      if (!(x > 0)) return toast(`Can’t value ${esc(sh.cur)} in € – settle into a € account instead.`, [], {err: true});
+      x = r2(x);
+    }
+    action = 'addTripEntry'; p = {date: sh.date, trip: t.name, type: 'Settle', cur: sh.cur, amount: sh.dir === 'in' ? a : -a, received: r, eur: x, account: acc.name, notes: sh.notes.trim()};
   }
   if (sh.kind === 'exchange') {
     const cur = (sh.cur || '').toUpperCase();
@@ -1439,21 +1609,21 @@ async function saveSheet() {
     if (diff === 0) { closeSheet(); return toast('✓ Wallet matches to the cent'); }
     action = 'addTripEntry'; p = {date: today(), trip: t.name, type: 'Adjust', cur: sh.cur, amount: diff / 100, item: 'Cash count difference', notes: `Counted ${fmtC(parseAmt(sh.actual), sh.cur)}`};
   }
-  local = {entry: Object.assign({row: null, eur: 0, account: '', ref: ''}, p, {item: p.item || (p.type === 'Exchange' ? 'Exchange € → ' + p.cur : p.type === 'Reconvert' ? 'Reconvert ' + p.cur + ' → €' : p.item)})};
-  if (p.type === 'Exchange' || p.type === 'Reconvert') {
-    local.tx = {date: p.date, cat: 'Travel', item: (p.type === 'Exchange' ? 'Exchange € → ' : 'Reconvert ') + p.amount.toFixed(2) + ' ' + p.cur + (p.type === 'Reconvert' ? ' → €' : ''),
-      amount: p.type === 'Exchange' ? p.eur : -p.eur, account: p.account, trip: p.trip, notes: 'Trip Log · ref pending', row: null, swile: 0, topup: 0};
-  }
+  local = localTrip(p);
   const btn = $('shSave'); btn.disabled = true; btn.textContent = 'Saving…';
   try {
     const out = await send(action, p, local);
     closeSheet();
     if (out.queued) { renderAll(); toast('Saved on this phone · syncs when you\'re back online'); return; }
-    S.data.tripLog.push(out.res.entry); if (out.res.tx) S.data.tx.push(out.res.tx);
+    (out.res.entries || [out.res.entry]).filter(Boolean).forEach(x => S.data.tripLog.push(x));
+    (out.res.txs || [out.res.tx]).filter(Boolean).forEach(x => S.data.tx.push(x));
     renderAll();
-    const msg = {Spend: `Spent ${fmtC(p.amount, p.cur)}`, Exchange: `Exchanged ${fmt(p.eur)} → ${fmtC(p.amount, p.cur)}`, Reconvert: `Reconverted ${fmtC(p.amount, p.cur)} → ${fmt(p.eur)}`, Adjust: 'Cash difference logged'}[p.type];
+    const m = n => money(n, p.cur), sp = p.split;
+    const msg = {Spend: !sp ? `Spent ${m(p.amount)}` : sp.by === 'other' ? `Your share ${m(p.amount)} · you owe it via Splitwise` : `Your share ${m(p.amount)} · ${m(r2(sp.total - p.amount))} owed to you`,
+      Exchange: `Exchanged ${fmt(p.eur)} → ${fmtC(p.amount, p.cur)}`, Reconvert: `Reconverted ${fmtC(p.amount, p.cur)} → ${fmt(p.eur)}`, Adjust: 'Cash difference logged',
+      Settle: `Settled ${m(Math.abs(p.amount))} ${p.amount > 0 ? 'into' : 'from'} ${esc(p.account)}`}[p.type];
     toast(msg + ' ✓');
-    softRefresh();
+    if (p.type === 'Settle' || (sp && p.cur === 'EUR')) refresh(true); else softRefresh();   // account balances moved
   } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save'; }
 }
 
@@ -1907,8 +2077,10 @@ async function listClick(e) {
   const dl = e.target.closest('[data-deltl]');
   if (dl) { const t = S.data.tripLog.find(x => x.row === +dl.dataset.deltl);
     const again = {date: t.date, trip: t.trip, type: t.type, cur: t.cur, amount: t.amount, eur: t.eur || 0, account: t.account || '', item: t.item, cat: t.cat || '', notes: t.notes || ''};
+    const grp = tlGroup(t);
     try { await run('deleteTripEntry', t.row, {item: t.item, amount: t.amount}); S.open = S.confirm = null;
-      restoreToast('Deleted ' + esc(t.item), () => send('addTripEntry', again, {entry: Object.assign({row: null, ref: ''}, again)}));
+      if (grp) toast('Deleted ' + esc(t.item) + ' and the lines saved with it');
+      else restoreToast('Deleted ' + esc(t.item), () => send('addTripEntry', again, localTrip(again)));
       await refresh(true); } catch (err) { fail(err); } return; }
   const sh = e.target.closest('[data-sheet]'); if (sh && !sh.disabled) return openSheet(sh.dataset.sheet, sh.dataset.cur);
   const ot = e.target.closest('[data-opentrip]'); if (ot) return navigate('trips', ot.dataset.opentrip);
