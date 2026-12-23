@@ -1240,7 +1240,7 @@ function renderTripDetail(t) {
 function splitCard(ls) {
   return `<div class="card"><div class="sec">Splitwise <span class="tiny">no money moves until you settle up</span></div>${ls.map(l => {
     const f = c => money(c / 100, l.cur), eq = l.eur == null ? ' · € value once settled' : l.cur === 'EUR' ? '' : ' ≈ ' + fmt(Math.abs(l.eur));
-    const parts = [l.owe ? 'your shares ' + f(l.owe) : '', l.paidGroup ? 'bills you paid for the group ' + f(l.paidGroup) : '',
+    const parts = [l.owe ? 'others paid for you ' + f(l.owe) : '', l.paidGroup ? 'bills you paid for the group ' + f(l.paidGroup) : '',
       l.lent ? 'paid for others ' + f(l.lent) : '', l.settled ? (l.settled < 0 ? 'you paid ' : 'you received ') + f(Math.abs(l.settled)) : ''].filter(Boolean).join(' · ');
     return `<div class="row" style="align-items:baseline;margin-top:4px"><span>${l.bal > 0 ? 'Friends owe you' : l.bal < 0 ? 'To settle' : esc(l.cur) + ' · all settled ✓'}</span>
         ${l.bal ? `<span class="num"><b class="${l.bal > 0 ? 'pos' : ''}">${f(Math.abs(l.bal))}</b><small class="muted">${eq}</small></span>` : ''}</div>
@@ -1270,7 +1270,18 @@ function walletCard(w) {
 
 /** The addTripEntry call that recreates an entry – null if it can't be edited (cash count, older 2-line splits). */
 function tripParams(e) {
-  if (e.pending || (e.ref && S.data.tripLog.filter(x => x.ref === e.ref).length > 1)) return null;
+  if (e.pending) return null;
+  const grp = e.ref ? S.data.tripLog.filter(x => x.ref === e.ref) : [e], lentRow = grp.find(x => x.type === 'Lent');
+  if (lentRow) {   // a bill I paid for the group
+    const sp = grp.find(x => x.type === 'Spend'), n = sp ? sp.notes || '' : '';
+    if (sp) return {date: sp.date, trip: sp.trip, cur: sp.cur, type: 'Spend', amount: sp.amount, item: sp.item, cat: sp.cat, account: sp.account || '',
+      eur: r2((sp.eur || 0) + (lentRow.eur || 0)), notes: n.split(' · ').slice(1).join(' · '), split: {total: r2(sp.amount + lentRow.amount), by: 'me'}};
+    const tx = S.data.tx.find(t => /^Split:/.test(t.notes || '') && (t.notes || '').indexOf('ref ' + e.ref) >= 0);   // € card
+    if (!tx) return null;
+    return {date: lentRow.date, trip: lentRow.trip, cur: 'EUR', type: 'Spend', amount: tx.amount, item: tx.item, cat: tx.cat, account: lentRow.account,
+      notes: tx.notes.replace(/ · ref \w+$/, '').split(' · ').slice(1).join(' · '), split: {total: r2(tx.amount + lentRow.amount), by: 'me'}};
+  }
+  if (grp.length > 1) return null;
   const base = {date: e.date, trip: e.trip, cur: e.cur, amount: e.amount};
   if (e.type === 'Spend' && viaSplitwise(e)) {
     const n = e.notes || '', m = n.match(/^Split: total [€]?([\d.]+)/); if (!m) return null;
@@ -1294,14 +1305,17 @@ function withoutEntry(e, fn) {
 /** Edit = its form filled in; saving deletes the old entry (with its lines), then saves the new one. */
 function editTripEntry(e) {
   const p = tripParams(e); if (!p) return;
-  const kind = {Spend: 'spend', Exchange: 'exchange', Reconvert: 'reconvert', Settle: 'settle'}[e.type];
+  const kind = {Spend: 'spend', Lent: 'spend', Exchange: 'exchange', Reconvert: 'reconvert', Settle: 'settle'}[e.type];
   withoutEntry(e, () => openSheet(kind, e.cur));
   const sh = S.sh;
-  Object.assign(sh, {date: e.date, notes: p.notes || '', edit: e});
+  Object.assign(sh, {date: p.date, notes: p.notes || '', edit: e});
   if (kind === 'spend') {
-    Object.assign(sh, {item: e.item, cat: e.cat});
-    if (p.split) Object.assign(sh, {split: '1', by: p.split.by, frac: 'custom', share: String(e.amount), amount: String(p.split.total), pay: e.cur});
-    else Object.assign(sh, {split: '', amount: String(e.amount), pay: e.account ? '@' + e.account : e.cur});
+    const ac = p.account ? acctCur(p.account) : '';
+    const pay = !p.account || p.account === 'Splitwise' ? p.cur : ac === 'EUR' ? 'EUR' : '@' + p.account;
+    Object.assign(sh, {item: p.item, cat: p.cat, pay});
+    if (ac === 'EUR') sh.account = p.account;
+    if (p.split) Object.assign(sh, {split: '1', by: p.split.by, frac: 'custom', share: String(p.amount), amount: String(p.split.total)});
+    else Object.assign(sh, {split: '', amount: String(p.amount)});
   }
   if (kind === 'exchange' || kind === 'reconvert') Object.assign(sh, {cur: e.cur, amount: String(e.amount), eur: String(e.eur), account: e.account});
   if (kind === 'settle') Object.assign(sh, {dir: e.amount > 0 ? 'in' : 'out', amount: String(Math.abs(e.amount)), to: e.account || '@cash',
@@ -1312,6 +1326,7 @@ function editTripEntry(e) {
 async function dropEdited(e) {
   try { await run('deleteTripEntry', e.row, {item: e.item, amount: e.amount}); }
   catch (err) { fail(err); return false; }
+  S.open = S.confirm = null;   // rows shift: don't leave another one open
   S.data.tripLog = S.data.tripLog.filter(x => x !== e && !(e.ref && x.ref === e.ref));
   if (e.ref) S.data.tx = S.data.tx.filter(t => (t.notes || '').indexOf('ref ' + e.ref) < 0);
   return true;
@@ -1435,6 +1450,7 @@ async function saveTransfer() {
     try { await run('deleteTransfer', old.row, {from: old.from, amount: old.amount}); }
     catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Update'; return; }   // nothing changed
     S.data.transfers = (S.data.transfers || []).filter(t => t !== old);
+    S.open = S.confirm = null;
     if (old.ref) S.data.tx = S.data.tx.filter(t => (t.notes || '').indexOf('ref ' + old.ref) < 0);
   }
   try {
@@ -1488,8 +1504,8 @@ function renderSheet() {
   const sh = S.sh, L = S.data.lists, tr = sh.kind === 'transfer';
   const t = tr ? null : tripByName(S.trip), ws = tr ? [] : sh.edit ? withoutEntry(sh.edit, () => wallets(t.name)) : wallets(t.name);
   const ls = tr ? [] : sh.edit ? withoutEntry(sh.edit, () => ledgers(t.name, ws)) : ledgers(t.name, ws);
-  if (sh.kind === 'spend' && sh.split && payAcctOf(sh)) sh.pay = payCurOf(sh);
-  if (sh.kind === 'spend' && !sh.split && sh.pay !== 'EUR' && !payAcctOf(sh) && !ws.some(x => x.cur === sh.pay && x.balance > 0))
+  if (sh.kind === 'spend' && sh.split && sh.by === 'other' && payAcctOf(sh)) sh.pay = payCurOf(sh);
+  if (sh.kind === 'spend' && !(sh.split && sh.by === 'other') && sh.pay !== 'EUR' && !payAcctOf(sh) && !ws.some(x => x.cur === sh.pay && x.balance > 0))
     sh.pay = (ws.find(x => x.balance > 0) || {cur: 'EUR'}).cur;
   const w = ws.find(x => x.cur === (sh.pay || sh.cur));
   const acctOpts = () => `<div class="opts c3">${L.accounts.map(a => `<button class="opt ${sh.account === a ? 'on' : ''}" data-k="account" data-v="${esc(a)}">${esc(a)}</button>`).join('')}</div>`;
@@ -1499,7 +1515,7 @@ function renderSheet() {
   if (tr) h += transferForm(dateNotes);
 
   if (sh.kind === 'spend') {
-    const pc = payCurOf(sh), cur = pc === 'EUR' ? '€' : pc === 'MYR' ? 'RM' : pc, a = parseAmt(sh.amount), other = !!sh.split;
+    const pc = payCurOf(sh), cur = pc === 'EUR' ? '€' : pc === 'MYR' ? 'RM' : pc, a = parseAmt(sh.amount), other = sh.split && sh.by === 'other';
     const seg = (k, list) => `<div class="seg">${list.map(([v, l]) => `<button data-k="${k}" data-v="${v}" class="${(sh[k] || '') === v ? 'on' : ''}">${l}</button>`).join('')}</div>`;
     const payOpts = other
       ? [...new Set(ws.map(x => x.cur).concat(ls.map(l => l.cur), payAccounts().map(x => x.cur)))].filter(c => c !== 'EUR').concat('EUR')
@@ -1606,7 +1622,12 @@ function spendHint(w, a) {
     if (!(share > 0)) return 'Enter your share.';
     if (share > a + 0.001) return '<span style="color:var(--bad)">Your share is more than the total bill.</span>';
     const ev = payCurOf(sh) === 'EUR' ? null : eurOf(wallets(S.trip), payCurOf(sh), cents(share)), eq = ev != null ? ' ≈ ' + fmt(ev) : '';
-    return `Your share <b>${m(share)}</b>${eq} counts on the trip · nothing leaves your wallet or accounts until you settle up`;
+    if (sh.by === 'other') return `Your share <b>${m(share)}</b>${eq} counts on the trip · nothing leaves your money until you settle up`;
+    let h = `Your share <b>${m(share)}</b>${eq} · <b>${m(r2(a - share))}</b> owed back to you`;
+    if (payAcctOf(sh)) h += ` · ${m(a)} leaves ${esc(payAcctOf(sh))}`;
+    else if (sh.pay === 'EUR') h += ` · ${m(a)} leaves ${esc(sh.account || '')}`;
+    else if (w) { const after = w.balance - cents(a); h += after < 0 ? ` · <span style="color:var(--bad)">only ${fmtC(w.balance / 100, w.cur)} in the wallet</span>` : ` · wallet after: ${fmtC(after / 100, w.cur)}`; }
+    return h;
   }
   if (payAcctOf(S.sh)) { const ev = eurOf([], payCurOf(S.sh), cents(a));
     return `${a > 0 ? money(a, payCurOf(S.sh)) + (ev != null ? ' ≈ <b>' + fmt(ev) + '</b>' : '') + ' · ' : ''}leaves ${esc(payAcctOf(S.sh))} (Net Worth) · counted as trip cost`; }
@@ -1646,7 +1667,7 @@ function localTrip(p) {
     if (lent > 0) ent({type: 'Lent', item: 'Lent · ' + p.item, amount: lent, eur: r2(p.eur - eS), account: p.account});
     tx({cat: 'Travel', item: p.item + ' from ' + p.account, amount: p.eur, account: acc0});
     tx({cat: 'Transfer to MYR', item: p.item + ' from ' + p.account, amount: -p.eur, account: acc0, trip: ''});
-  } else if (p.type === 'Spend' && p.split) ent({type: 'Spend', item: p.item, cat: p.cat, amount: p.amount, account: 'Splitwise',
+  } else if (p.type === 'Spend' && p.split && p.split.by === 'other') ent({type: 'Spend', item: p.item, cat: p.cat, amount: p.amount, account: 'Splitwise',
     notes: `Split: total ${p.split.total}, ${p.split.by === 'me' ? 'I paid' : 'paid by someone else'}`});
   else if (p.type === 'Settle' && !p.account) ent({type: 'Settle', item: 'Splitwise settle-up', amount: p.amount});
   else if (p.type === 'Spend' && p.cur === 'EUR') {
@@ -1683,10 +1704,10 @@ async function saveSheet() {
       closeSheet();
       return addTxFlow({date: sh.date, cat: sh.cat, item: sh.item.trim(), amount: a, account: sh.account, trip: t.name, notes: sh.notes.trim()});
     }
-    const pa = split ? '' : payAcctOf(sh), pcur = payCurOf(sh);
-    if (!split && !pa && sh.pay !== 'EUR' && w && cents(a) > w.balance) return toast(`Only ${fmtC(w.balance / 100, w.cur)} left in the wallet.`, [], {err: true});
+    const other = split && by === 'other', pa = other ? '' : payAcctOf(sh), pcur = payCurOf(sh);
+    if (!other && !pa && sh.pay !== 'EUR' && w && cents(a) > w.balance) return toast(`Only ${fmtC(w.balance / 100, w.cur)} left in the wallet.`, [], {err: true});
     action = 'addTripEntry'; p = {date: sh.date, trip: t.name, type: 'Spend', cur: pcur, amount: share, item: sh.item.trim(), cat: sh.cat, notes: sh.notes.trim(),
-      account: pa || (sh.pay === 'EUR' && !split ? sh.account : '')};
+      account: pa || (sh.pay === 'EUR' && !other ? sh.account : '')};
     if (pa) { const ev = eurOf([], pcur, cents(a)); if (!(ev > 0)) return toast(`No ${esc(pcur)} → € rate (Net Worth “1 EUR to MYR”).`, [], {err: true}); p.eur = r2(ev); }
     if (split) p.split = {total: a, by};
   }
@@ -1734,11 +1755,11 @@ async function saveSheet() {
     (out.res.txs || [out.res.tx]).filter(Boolean).forEach(x => S.data.tx.push(x));
     renderAll();
     const m = n => money(n, p.cur), sp = p.split;
-    const msg = {Spend: !sp ? `Spent ${m(p.amount)}` : `Your share ${m(p.amount)} · to settle via Splitwise`,
+    const msg = {Spend: !sp ? `Spent ${m(p.amount)}` : sp.by === 'other' ? `Your share ${m(p.amount)} · to settle via Splitwise` : `Paid ${m(sp.total)} · your share ${m(p.amount)} · ${m(r2(sp.total - p.amount))} owed to you`,
       Exchange: `Exchanged ${fmt(p.eur)} → ${fmtC(p.amount, p.cur)}`, Reconvert: `Reconverted ${fmtC(p.amount, p.cur)} → ${fmt(p.eur)}`, Adjust: 'Cash difference logged',
       Settle: `Settled ${m(Math.abs(p.amount))} ${p.amount > 0 ? 'into' : 'from'} ${p.account ? esc(p.account) : esc(p.cur) + ' cash'}`}[p.type];
     toast((old ? 'Updated · ' : '') + msg + ' ✓');
-    if (old || (p.type === 'Settle' && p.account) || (p.type === 'Spend' && p.account && p.account !== 'Splitwise')) refresh(true); else softRefresh();   // account balances moved
+    if (old || (sp && sp.by === 'me') || (p.type === 'Settle' && p.account) || (p.type === 'Spend' && p.account && p.account !== 'Splitwise')) refresh(true); else softRefresh();   // account balances moved
   } catch (err) {
     if (!old) { fail(err); btn.disabled = false; btn.textContent = 'Save'; return; }
     closeSheet(); renderAll(); refresh(true);   // the old entry is gone: offer it back
