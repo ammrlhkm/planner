@@ -191,11 +191,11 @@ function deleteTx(row, expect) {
  *            so Cash Flow shows the exact net cost of the trip.
  * Adjust     cash count difference (+ missing / − extra) so the wallet closes at 0.00.
  *
- * Split bills (Splitwise, per trip and currency – Account column "Splitwise" or type Lent/Settle):
- * Spend + split, I paid   my share = Spend; the others' part = Lent (out of the cash wallet, or for €
- *                         a Travel line on the card account, like an exchange) – friends now owe it.
- * Spend + split, other    my share = Spend with Account "Splitwise": a cost, the wallet doesn't move,
- *                         and I now owe it.
+ * Split bills (Splitwise, per trip and currency): no money moves when the bill is logged.
+ * Spend + split           my share = Spend with Account "Splitwise": a trip cost, to settle later
+ *                         (whoever paid – Notes keep the total and who paid). Wallets/accounts don't move.
+ * Lent                    (older entries) the others' part of a bill I paid when it was logged.
+ * Settle from/into the cash wallet (Account empty): only the wallet moves – the € left at the exchange.
  * Paid from a non-€ account (e.g. RM from CIMB): Spend (+ Lent) with that account; the account moves
  *                         in Net Worth and Transactions gets Travel +€ / Transfer to MYR −€ (same € value):
  *                         the trip cost shows in Cash Flow, paid out of the money saved in Malaysia.
@@ -234,10 +234,10 @@ function addTripEntry(p) {
   const moves = type === 'Exchange' || type === 'Reconvert';
   const split = type === 'Spend' && p.split && (p.split.by === 'me' || p.split.by === 'other') ? p.split : null;
   const total = split ? round2_(p.split.total) : amt;
-  const lent = split && split.by === 'me' ? round2_(total - amt) : 0;
+  const lent = 0;   // split bills no longer pay anything when logged
   const received = round2_(p.received || 0);
   // Spend paid from a non-€ account (RM from CIMB, …)
-  const payAcct = type === 'Spend' && p.account && p.account !== TL.SPLITWISE && !(split && split.by === 'other') ? String(p.account) : '';
+  const payAcct = type === 'Spend' && !split && p.account && p.account !== TL.SPLITWISE ? String(p.account) : '';
   const pacur = payAcct ? accountCur_(ss, L, payAcct) : '';
   const fromAcct = !!pacur && pacur !== 'EUR';
 
@@ -251,13 +251,14 @@ function addTripEntry(p) {
   if (moves && L.accounts.indexOf(p.account) < 0) throw new Error('Pick the € account.');
   if (type === 'Spend' && !L.cats.some(c => c.name === p.cat)) throw new Error('Pick a category.');
   if (split && total < amt) throw new Error('Your share can’t be more than the total bill.');
-  if (lent > 0 && cur === 'EUR' && L.accounts.indexOf(p.account) < 0) throw new Error('Pick the € account you paid with.');
   if (payAcct && !pacur) throw new Error('Pick the account you paid with.');
   if (fromAcct && cur !== pacur) throw new Error(payAcct + ' is in ' + pacur + ' – enter the amount in ' + pacur + '.');
   if (fromAcct && !(eur > 0)) throw new Error('The € value of this payment is missing.');
   if (fromAcct && !L.cats.some(c => c.name === TR.SAVING_CAT)) throw new Error('Category "' + TR.SAVING_CAT + '" is missing in Settings.');
   let acur = '';
-  if (type === 'Settle') {
+  const cash = type === 'Settle' && !String(p.account || '').trim();   // settle with the trip's cash wallet
+  if (cash && cur === 'EUR') throw new Error('Pick the € account.');
+  if (type === 'Settle' && !cash) {
     acur = accountCur_(ss, L, String(p.account || ''));
     if (!acur) throw new Error('Pick the account.');
     if (!(received > 0)) throw new Error('Enter the amount ' + (amt > 0 ? 'received' : 'paid') + '.');
@@ -281,10 +282,9 @@ function addTripEntry(p) {
       const bal = walletBalance_(log.rows, trip, cur);
       if (amt > bal + 0.001) throw new Error('Only ' + bal.toFixed(2) + ' ' + cur + ' left in this wallet.');
     }
-    if (type === 'Settle') {
-      const bal = splitBalance_(log.rows, trip, cur);
-      if (amt > 0 && amt > bal + 0.001) throw new Error(bal > 0 ? 'Friends owe you only ' + money(bal) + '.' : 'Nobody owes you anything in ' + cur + '.');
-      if (amt < 0 && -amt > -bal + 0.001) throw new Error(bal < 0 ? 'You owe only ' + money(-bal) + '.' : 'You don’t owe anything in ' + cur + '.');
+    if (cash && amt < 0) {
+      const bal = walletBalance_(log.rows, trip, cur);
+      if (-amt > bal + 0.001) throw new Error('Only ' + bal.toFixed(2) + ' ' + cur + ' left in this wallet.');
     }
     const ref = String(p.cid || Utilities.getUuid()).replace(/[^0-9a-z]/gi, '').slice(-8).toLowerCase();
     const C = TL.COL, date = Utilities.parseDate(p.date, tz, 'yyyy-MM-dd');
@@ -317,8 +317,10 @@ function addTripEntry(p) {
       const via = L.accounts[0], what = item + ' · ' + money(total) + ' from ' + payAcct, note = 'Trip Log · paid from ' + payAcct + ' · ref ' + ref;
       tx({ cat: 'Travel', item: what, amount: eur, account: via, notes: note });
       tx({ cat: TR.SAVING_CAT, item: what, amount: -eur, account: via, trip: '', notes: note });
-    } else if (type === 'Spend' && split && split.by === 'other') {
+    } else if (type === 'Spend' && split) {
       put({ type: 'Spend', item: item, cat: p.cat, amount: amt, account: TL.SPLITWISE, notes: splitNote });
+    } else if (cash) {
+      put({ type: 'Settle', item: item, amount: amt, account: '', notes: notes });
     } else if (type === 'Spend' && cur === 'EUR') {
       // € card, I paid the whole bill: my share is an ordinary trip expense; the rest is lent
       tx({ cat: p.cat, item: item, amount: amt, account: p.account, notes: splitNote + (lent > 0 ? ' · ref ' + ref : '') });
@@ -417,9 +419,9 @@ function accountCur_(ss, L, name) {
 /** Wallet summary formulas that know about split bills (runs once on an older Trip Log tab). */
 function upgradeTripLog_(sh) {
   // cash lines only: Spend / Lent with an empty Account (not Splitwise, not paid from an account)
-  if (/K5:K,"="/.test(sh.getRange('T5').getFormula())) return;
+  if (/"Settle"/.test(sh.getRange('X5').getFormula())) return;
   sh.getRange('T5').setFormula('=MAP(O5:O,P5:P,LAMBDA(t,c,IF(t="","",SUMIFS(H5:H,C5:C,t,G5:G,c,D5:D,"Spend",K5:K,"="))))');
-  sh.getRange('X5').setFormula('=ARRAYFORMULA(IF(O5:O="",,ROUND(Q5:Q-T5:T-U5:U-V5:V-MAP(O5:O,P5:P,LAMBDA(t,c,IF(t="",0,SUMIFS(H5:H,C5:C,t,G5:G,c,D5:D,"Lent",K5:K,"=")))),2)))');
+  sh.getRange('X5').setFormula('=ARRAYFORMULA(IF(O5:O="",,ROUND(Q5:Q-T5:T-U5:U-V5:V-MAP(O5:O,P5:P,LAMBDA(t,c,IF(t="",0,SUMIFS(H5:H,C5:C,t,G5:G,c,D5:D,"Lent",K5:K,"=")-SUMIFS(H5:H,C5:C,t,G5:G,c,D5:D,"Settle",K5:K,"=")))),2)))');
   sh.getRange('D5:D').setDataValidation(SpreadsheetApp.newDataValidation().requireValueInList(TL.TYPES, true).build());
 }
 
@@ -446,9 +448,9 @@ function walletBalance_(rows, trip, cur) {
   let c = 0;
   rows.forEach(r => {
     if (r.trip !== trip || r.cur !== cur) return;
-    if (r.type === 'Settle' || ((r.type === 'Spend' || r.type === 'Lent') && r.account)) return;   // not paid from the cash
+    if ((r.type === 'Settle' || r.type === 'Spend' || r.type === 'Lent') && r.account) return;   // not the cash
     const x = Math.round(r.amount * 100);
-    if (r.type === 'Exchange') c += x; else c -= x;   // Spend, Adjust, Reconvert, Lent reduce the cash
+    if (r.type === 'Exchange' || r.type === 'Settle') c += x; else c -= x;   // Settle: + received, − paid   // Spend, Adjust, Reconvert, Lent reduce the cash
   });
   return c / 100;
 }
