@@ -247,14 +247,29 @@ select{background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),
 .mrow .sh{font-size:12px;color:var(--muted);min-width:34px;text-align:right;font-variant-numeric:tabular-nums}
 .edit-grp{margin-top:16px} .edit-grp:first-of-type{margin-top:4px}
 .edit-grp .gh{display:flex;justify-content:space-between;font-size:12px;font-weight:650;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin-bottom:6px}
-.erow{display:flex;align-items:center;gap:10px;padding:4px 0}
-.erow label{flex:1;font-size:14px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.erow .in{display:flex;align-items:center;gap:6px;width:150px;background:var(--field);border-radius:11px;padding:0 10px;border:1.5px solid transparent}
-.erow .in:focus-within{border-color:var(--accent);background:var(--card)}
+.erow{display:flex;align-items:center;gap:12px;padding:9px 0;border-top:1px solid var(--line)}
+.edit-grp .gh + .erow{border-top:0}
+.erow .lab{flex:1;min-width:0}
+.erow label{display:block;font-size:14.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.erow .dl{display:block;font-size:12px;color:var(--faint);font-variant-numeric:tabular-nums;margin-top:1px}
+.erow .dl:empty{display:none}
+.erow .dl b{font-weight:600;color:var(--muted)}
+.erow.changed label::after{content:"";display:inline-block;width:6px;height:6px;border-radius:50%;background:var(--accent);margin-left:7px;vertical-align:2px}
+.erow .in{display:flex;align-items:center;gap:4px;width:136px;flex:none;background:var(--field);border-radius:12px;padding:0 12px;border:1.5px solid transparent;transition:border-color .15s,box-shadow .15s,background-color .15s}
+.erow .in:focus-within{border-color:var(--accent);background:var(--card);box-shadow:0 0 0 4px var(--soft)}
 .erow .in span{font-size:13px;color:var(--faint);flex:none}
-.erow input{background:none;border:0;padding:9px 0;min-height:40px;text-align:right;font-variant-numeric:tabular-nums;font-size:15px}
+.erow input{background:none;border:0;padding:0;height:40px;min-height:0;text-align:right;font-variant-numeric:tabular-nums;font-size:16px;font-weight:550;width:100%}
 .erow input:focus{background:none}
+.erow input::placeholder{color:var(--faint);font-weight:400}
 .erow input:disabled{color:var(--muted)}
+input:focus-visible,select:focus-visible,textarea:focus-visible{outline:none}   /* fields show focus with their own border */
+.wfoot{display:flex;align-items:center;gap:12px;background:var(--card);border-radius:16px;padding:10px 10px 10px 16px;box-shadow:0 -1px 0 var(--line),0 8px 24px rgba(16,24,40,.12)}
+.wfoot .tot{flex:1;min-width:0;line-height:1.25}
+.wfoot .tot small{display:block;font-size:11.5px;color:var(--muted)}
+.wfoot .tot b{font-size:18px;font-variant-numeric:tabular-nums}
+.wfoot .btn{width:auto;padding:0 22px;flex:none}
+body.typing nav{transform:translateY(110%);transition:transform .2s var(--ease)}
+body.typing .savebar{bottom:calc(8px + env(safe-area-inset-bottom))}
 .pos{color:var(--good)} .pend{color:var(--amber);font-weight:650}
 .kv{display:flex;justify-content:space-between;gap:10px;font-size:14px;padding:5px 0}
 .kv span:first-child{color:var(--muted)}
@@ -2016,17 +2031,27 @@ function editCard(d) {
   d.groups.forEach(g => {
     h += `<div class="edit-grp"><div class="gh"><span>${esc(niceGroup(g.name))}</span><span class="num" style="text-transform:none">${est.groups[g.name] != null ? esc(est.groups[g.name]) : ''}</span></div>`;
     g.rows.forEach(r => {
-      const ph = mi > 0 && r.vals[mi - 1] != null ? String(r.vals[mi - 1]) : '';
-      h += `<div class="erow"><label>${esc(r.name)}</label><div class="in"><span>${unitPre(r.unit)}</span>
-        <input inputmode="decimal" data-wk="${esc(g.name + '|' + r.name)}" value="${esc(val(g, r))}" placeholder="${esc(ph)}" ${r.input[mi] ? '' : 'disabled title="Formula in the sheet"'}>${r.unit === 'g' ? '<span>g</span>' : ''}</div></div>`;
+      const ph = mi > 0 && r.vals[mi - 1] != null ? String(r.vals[mi - 1]) : '', k = g.name + '|' + r.name;
+      h += `<div class="erow ${k in dr ? 'changed' : ''}"><div class="lab"><label>${esc(r.name)}</label><span class="dl">${deltaLine(d, r, val(g, r))}</span></div><div class="in"><span>${unitPre(r.unit)}</span>
+        <input inputmode="decimal" enterkeyhint="next" autocomplete="off" data-wk="${esc(k)}" value="${esc(val(g, r))}" placeholder="${esc(ph)}" ${r.input[mi] ? '' : 'disabled title="Formula in the sheet"'}>${r.unit === 'g' ? '<span>g</span>' : ''}</div></div>`;
     });
     h += '</div>';
   });
-  h += `<div class="nw" style="display:flex;justify-content:space-between;align-items:baseline;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)">
-      <span class="muted small">Net worth ${esc(m.label)}</span><span class="num" id="wEst"><b style="font-size:19px">${est.rm != null ? RM(est.rm) : '—'}</b>${est.eur != null ? ` <span class="muted small">· ${fmt0(est.eur)}</span>` : ''}</span></div>
-    <div class="hint">€ accounts are your Cash Flow balance check – changing them changes the Difference there.</div>
-    <div class="grid2" style="margin-top:14px">${mi > 0 ? '<button class="btn" data-w="copy">Fill from last month</button>' : '<span></span>'}<button class="btn primary" data-w="save" ${W.saving ? 'disabled' : ''}>${W.saving ? 'Saving…' : 'Save'}</button></div></div>`;
+  h += `<div class="hint" style="margin-top:14px">€ accounts are your Cash Flow balance check – changing them changes the Difference there.${mi > 0 ? ` Empty fields show last month’s figure. <button class="linkbtn" data-w="copy" style="padding:0">Fill empty ones from last month</button>` : ''}</div></div>
+    <div class="savebar"><div class="wfoot"><div class="tot"><small>Net worth · ${esc(m.label)} <span id="wN">${Object.keys(dr).length ? '· ' + Object.keys(dr).length + ' changed' : ''}</span></small><span id="wEst">${estHtml(est)}</span></div>
+      <button class="btn primary" data-w="save" ${W.saving ? 'disabled' : ''}>${W.saving ? 'Saving…' : 'Save'}</button></div></div>`;
   return h;
+}
+const estHtml = est => `<b class="num">${est.rm != null ? RM(est.rm) : '—'}</b>${est.eur != null ? ` <span class="muted small num">· ${fmt0(est.eur)}</span>` : ''}`;
+/** Under each account: last month's figure and the change typed so far. */
+function deltaLine(d, r, v) {
+  const mi = W.mi, prev = mi > 0 ? r.vals[mi - 1] : null, pre = unitPre(r.unit), lbl = mi > 0 ? d.months[mi - 1].label : '';
+  if (prev == null) return '';
+  const f = n => (pre === '€' ? '€' : pre ? pre + ' ' : '') + Math.abs(n).toLocaleString('en', {minimumFractionDigits: 2, maximumFractionDigits: 2}) + (r.unit === 'g' ? ' g' : '');
+  const cur = v === '' ? null : parseAmt(v);
+  if (cur == null || isNaN(cur)) return `${esc(lbl)}: ${f(prev)}`;
+  const dd = Math.round((cur - prev) * 100) / 100;
+  return dd ? `<b>${dd > 0 ? '+' : '−'}${f(dd)}</b> vs ${esc(lbl)}` : `same as ${esc(lbl)}`;
 }
 /** Live totals while typing, the same way the sheet adds them up. */
 function worthPreview(d) {
@@ -2075,11 +2100,24 @@ $('worthBody').addEventListener('click', e => {
   if (k === 'save') return saveWorth();
   renderWorth();
 });
+$('worthBody').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || !e.target.dataset.wk) return;
+  e.preventDefault();
+  const all = [...document.querySelectorAll('#worthBody input[data-wk]:not(:disabled)')], i = all.indexOf(e.target);
+  if (all[i + 1]) { all[i + 1].focus(); all[i + 1].select(); } else e.target.blur();
+});
+/* While a field is being typed in, hide the tab bar so the keyboard leaves room for the form. */
+document.addEventListener('focusin', e => { if (/INPUT|TEXTAREA/.test(e.target.tagName) && !/date|checkbox|radio/.test(e.target.type)) document.body.classList.add('typing'); });
+document.addEventListener('focusout', () => setTimeout(() => { const a = document.activeElement; if (!a || !/INPUT|TEXTAREA/.test(a.tagName)) document.body.classList.remove('typing'); }, 60));
 $('worthBody').addEventListener('input', e => {
   const k = e.target.dataset.wk; if (!k) return;
   W.draft[k] = e.target.value;
   const est = worthPreview(W.d), el = $('wEst');
-  if (el) el.innerHTML = `<b style="font-size:19px">${est.rm != null ? RM(est.rm) : '—'}</b>${est.eur != null ? ` <span class="muted small">· ${fmt0(est.eur)}</span>` : ''}`;
+  if (el) el.innerHTML = estHtml(est);
+  const row = e.target.closest('.erow'), [gn, rn] = [k.slice(0, k.indexOf('|')), k.slice(k.indexOf('|') + 1)];
+  const g = W.d.groups.find(x => x.name === gn), r = g && g.rows.find(x => x.name === rn);
+  if (row && r) { row.classList.add('changed'); row.querySelector('.dl').innerHTML = deltaLine(W.d, r, e.target.value); }
+  const n = $('wN'); if (n) n.textContent = '· ' + Object.keys(W.draft).length + ' changed';
   document.querySelectorAll('#worthBody .edit-grp').forEach((gEl, i) => { const g = W.d.groups[i]; const t = gEl.querySelector('.gh .num'); if (t && g) t.textContent = est.groups[g.name] || ''; });
 });
 /* Redraw the chart only when the width changes (rotation) – the phone keyboard opening also fires
