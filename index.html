@@ -928,6 +928,7 @@ function renderMonth() {
       <div><span>Planned saving</span><b class="num">${planSave ? fmt0(planSave) : '—'}</b></div></div></div>`;
   }
   h += accountsCard();
+  h += recurringCard(m.key, st);
 
   // --- Needs · Wants · Savings
   if (st.closed) {
@@ -961,6 +962,27 @@ function renderMonth() {
     <div id="txList"></div></div>`;
   $('monthBody').innerHTML = h;
   renderTxList();
+}
+
+/** The month's Recurring items: what landed (the cell) or what's expected and not logged yet. Tap one to set it. */
+function recurringCard(key, st) {
+  const R = S.data.recurring; if (!R) return '';
+  const ki = R.keys.indexOf(key); if (ki < 0) return '';
+  const items = R.items.filter(x => x.vals[ki] != null || x.expected);
+  if (!items.length) return '';
+  const past = st.closed || !st.current ? true : null, today = new Date().getDate();
+  const todo = items.filter(x => x.vals[ki] == null && x.expected && !x.fx[ki] && (past || x.day <= today));
+  const inc = n => isIncomeCat(n);
+  const row = x => {
+    const v = x.vals[ki], due = v == null && x.expected && (past || x.day <= today);
+    const sub = [esc(x.account), x.day ? 'day ' + x.day : ''].filter(Boolean).join(' · ') + (v == null ? (due ? ' · <span style="color:var(--amber)">not logged yet</span>' : ' · expected') : '');
+    return `<div class="li" data-rec="${x.row}"><div class="row">${avatar(x.cat)}<div class="mid"><div class="t">${esc(x.item)}</div><div class="s">${sub}</div></div>
+      <div class="a num ${v != null && inc(x.cat) ? 'pos' : ''}" style="${v == null ? 'color:var(--faint);font-weight:500' : ''}">${v != null ? (inc(x.cat) ? '+' : '') + fmt(v) : fmt(x.expected)}</div></div></div>`;
+  };
+  const open = S.recOpen != null ? S.recOpen : todo.length > 0;
+  return `<div class="card"><div class="sec">Recurring <span class="row" style="gap:8px">${todo.length ? `<span class="tiny" style="color:var(--amber)">${todo.length} to log</span>` : '<span class="tiny">all logged ✓</span>'}
+      <button class="linkbtn" data-act="recfold" style="padding:0">${open ? 'Hide' : 'Show'}</button></span></div>
+    ${open ? items.map(row).join('') + '<div class="hint">Tap a bill to enter what actually landed this month. It fills the Recurring tab and moves the account, like a transaction.</div>' : ''}</div>`;
 }
 
 /** Latest month-end balances from the Net Worth tab (sent by getNetWorth_ in the Apps Script).
@@ -1492,6 +1514,13 @@ async function saveTransfer() {
 }
 
 function openSheet(kind, extra) {
+  if (kind === 'recurring') {
+    const {x, ki} = extra;
+    S.sh = {kind, x, ki, key: S.data.recurring.keys[ki], amount: x.vals[ki] != null ? String(x.vals[ki]) : ''};
+    renderSheet(); $('sheet').classList.add('on');
+    if (H().m !== 'sheet') history.pushState({...H(), m: 'sheet', d: H().d + 1}, '');
+    return;
+  }
   if (kind === 'refund') {
     const t = extra, acc = t.account === 'Swile' ? (S.data.lists.accounts.find(a => a !== 'Swile') || 'BP') : t.account;
     S.sh = {kind, tx: t, date: today(), notes: '', amount: '', account: acc};
@@ -1557,7 +1586,40 @@ async function saveRefund() {
   addTxFlow(p);
 }
 
+function recForm() {
+  const sh = S.sh, x = sh.x, v = x.vals[sh.ki], m = S.data.cash.months.find(mm => mm.key === sh.key);
+  return `<div class="grab"></div><h2>${esc(x.item)}</h2>
+    <div class="muted small">${esc(x.cat)} · ${esc(x.account)} · ${m ? esc(m.label) : esc(sh.key)}${x.expected ? ' · usually ' + fmt(x.expected) : ''}</div>
+    <div class="lbl" style="margin-top:14px">${isIncomeCat(x.cat) ? 'Received' : 'Paid'} this month (€)</div>
+    <input data-in="amount" inputmode="decimal" value="${esc(sh.amount)}" placeholder="${x.expected ? x.expected.toFixed(2) : '0.00'}" autocomplete="off">
+    <div class="row" style="gap:8px;margin-top:10px;justify-content:flex-start">${x.expected ? `<button class="chip" data-recq="${x.expected}">Usual ${fmt(x.expected)}</button>` : ''}
+      ${v != null ? '<button class="chip" data-recq="">Clear – didn’t happen</button>' : ''}</div>
+    <div class="hint" id="shHint">${recHint()}</div>
+    <div class="grid2" style="margin-top:22px"><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="shSave">Save</button></div>`;
+}
+function recHint() {
+  const sh = S.sh, x = sh.x, old = x.vals[sh.ki] || 0, a = sh.amount === '' ? 0 : parseAmt(sh.amount);
+  if (sh.amount !== '' && !(a > 0)) return 'Enter the amount.';
+  const d = r2(a - old), sign = isIncomeCat(x.cat) ? 1 : -1;
+  if (!d) return old ? 'No change.' : 'Enter what landed – the usual amount is one tap above.';
+  const mv = sign * d;
+  return `${esc(x.account)} <b>${mv > 0 ? '+' : '−'}${fmt(Math.abs(mv))}</b> · Cash Flow counts ${a ? fmt(a) : 'nothing'} for ${esc(x.item)} this month`;
+}
+async function saveRec() {
+  const sh = S.sh, x = sh.x, a = sh.amount.trim() === '' ? '' : r2(parseAmt(sh.amount));
+  if (a !== '' && !(a > 0)) return toast('Enter the amount.', [], {err: true});
+  if ((a === '' ? null : a) === x.vals[sh.ki]) { closeSheet(); return; }
+  const btn = $('shSave'); btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const out = await run('setRecurring', {row: x.row, item: x.item, key: sh.key, amount: a});
+    S.data.recurring = out.recurring; S.recOpen = true; closeSheet(); renderAll();
+    toast(a === '' ? `${esc(x.item)} cleared` : `${esc(x.item)} · ${fmt(a)} ✓`);
+    refresh(true);   // Cash Flow totals and balances
+  } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save'; }
+}
+
 function renderSheet() {
+  if (S.sh.kind === 'recurring') { $('sheetPanel').innerHTML = recForm(); return; }
   if (S.sh.kind === 'refund') { $('sheetPanel').innerHTML = refundForm(); return; }
   const sh = S.sh, L = S.data.lists, tr = sh.kind === 'transfer';
   const t = tr ? null : tripByName(S.trip), ws = tr ? [] : sh.edit ? withoutEntry(sh.edit, () => wallets(t.name)) : wallets(t.name);
@@ -1748,6 +1810,7 @@ function localTrip(p) {
 async function saveSheet() {
   if (S.sh.kind === 'transfer') return saveTransfer();
   if (S.sh.kind === 'refund') return saveRefund();
+  if (S.sh.kind === 'recurring') return saveRec();
   const sh = S.sh, t = tripByName(S.trip), old = sh.edit;
   const ws = old ? withoutEntry(old, () => wallets(t.name)) : wallets(t.name), w = ws.find(x => x.cur === (sh.pay || sh.cur));
   const a = r2(parseAmt(sh.amount)), e = r2(parseAmt(sh.eur));
@@ -1838,6 +1901,8 @@ $('sheetPanel').addEventListener('click', e => {
     else S.sh[k] = v;
     return renderSheet();
   }
+  const rq = e.target.closest('[data-recq]');
+  if (rq) { S.sh.amount = rq.dataset.recq; if (rq.dataset.recq === '') return saveRec(); renderSheet(); return; }
   if (e.target.closest('[data-act="close"]')) return closeSheet();
   if (e.target.id === 'shSave') return saveSheet();
 });
@@ -1852,6 +1917,7 @@ $('sheetPanel').addEventListener('input', e => {
   if (k === 'curOther') { const v = e.target.value.toUpperCase().replace(/[^A-Z]/g, ''); if (v.length === 3) { sh.cur = v; renderSheet(); } return; }
   sh[k] = e.target.value;
   if (sh.kind === 'refund') { if ($('shHint')) $('shHint').innerHTML = refundHint(); return; }
+  if (sh.kind === 'recurring') { if ($('shHint')) $('shHint').innerHTML = recHint(); return; }
   if (sh.kind === 'transfer') { if ($('shHint')) $('shHint').innerHTML = trHint(); return; }
   const t = tripByName(S.trip), w = wallets(t.name).find(x => x.cur === (sh.pay || sh.cur)), hint = $('shHint');
   if (!hint) return;
@@ -2276,6 +2342,7 @@ async function listClick(e) {
   const rerender = () => S.view === 'month' ? renderMonth() : renderTrips();
   const a = e.target.closest('[data-act]');
   if (a) { const k = a.dataset.act;
+    if (k === 'recfold') { S.recOpen = !(document.querySelector('[data-rec]')); }
     if (k === 'zero') S.showZero = !S.showZero; if (k === 'all') S.showAllTx = !S.showAllTx; if (k === 'cancel') S.confirm = null;
     if (k === 'search') S.search = S.search == null ? '' : null;
     if (k === 'clearcat') S.catF = null;
@@ -2293,6 +2360,9 @@ async function listClick(e) {
     try { await run('deleteTransfer', x.row, {from: x.from, amount: x.amount}); S.open = S.confirm = null;
       restoreToast('Transfer deleted · balances put back', () => send('addTransfer', again, {transfer: Object.assign({row: null, ref: ''}, again)}));
       await refresh(true); } catch (err) { fail(err); } return; }
+  const rc = e.target.closest('[data-rec]');
+  if (rc) { const R = S.data.recurring, x = R.items.find(i => i.row === +rc.dataset.rec), ki = R.keys.indexOf(S.data.cash.months[S.monthIdx].key);
+    if (x && ki >= 0) { if (x.fx[ki]) return toast('That month is a formula in the Recurring tab.', [], {err: true}); openSheet('recurring', {x, ki}); } return; }
   const nwb = e.target.closest('[data-nw]');
   if (nwb) { S.nwOpen[nwb.dataset.nw] = !S.nwOpen[nwb.dataset.nw]; return renderMonth(); }
   const fc = e.target.closest('[data-fcat]');

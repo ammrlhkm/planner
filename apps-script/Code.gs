@@ -52,6 +52,7 @@ const ACTIONS = {
   deleteTx: deleteTx,
   addTripEntry: addTripEntry,
   deleteTripEntry: deleteTripEntry,
+  setRecurring: setRecurring,
   addTransfer: addTransfer,
   deleteTransfer: deleteTransfer,
   getNetWorthDetail: getNetWorthDetail,
@@ -127,6 +128,7 @@ function getData() {
     trips: readTrips_(ss, tz),
     tripLog: readTripLog_(ss, tz).rows,
     transfers: readTransfers_(ss, tz).rows,
+    recurring: readRecurring_(ss, tz),
     netWorth: getNetWorth_(),
     shortcuts: getShortcuts_(),
     theme: PropertiesService.getUserProperties().getProperty('theme') || 'auto',
@@ -987,3 +989,66 @@ function num_(v) {
 }
 
 function unique_(a) { return a.filter((x, i) => a.indexOf(x) === i); }
+
+
+/* ------------------------------------------------------------------ */
+/* Recurring tab – one cell per item per month                         */
+/* ------------------------------------------------------------------ */
+
+/** The Recurring grid: month keys (G..) and every item with its expected amount and month values.
+ *  { keys:['2026-12',…], items:[{row,item,cat,account,day,expected,vals:[n|null],fx:[bool]}] } */
+function readRecurring_(ss, tz) {
+  const sh = ss.getSheetByName(CFG.RECURRING_SHEET);
+  if (!sh) return null;
+  const rng = sh.getRange('B5:T40');                       // row 5 = header; B item, C cat, D account, E day, F expected, G.. months
+  const v = rng.getValues(), d = rng.getDisplayValues(), f = rng.getFormulas();
+  const cols = [];
+  for (let k = 5; k < v[0].length; k++) { const key = monthKey_(v[0][k], d[0][k], tz); if (key) cols.push({k: k, key: key}); }
+  const items = [];
+  for (let r = 1; r < v.length; r++) {
+    const item = String(d[r][0]).trim();
+    if (/^Total/i.test(item)) break;
+    if (!item || !String(d[r][1]).trim()) continue;
+    items.push({ row: 5 + r, item: item, cat: String(d[r][1]).trim(), account: String(d[r][2]).trim(),
+      day: Number(v[r][3]) || 0, expected: typeof v[r][4] === 'number' ? v[r][4] : 0,
+      vals: cols.map(c => typeof v[r][c.k] === 'number' && v[r][c.k] !== 0 ? v[r][c.k] : null),
+      fx: cols.map(c => !!f[r][c.k]) });
+  }
+  return { keys: cols.map(c => c.key), items: items };
+}
+
+/** Set (or clear, amount '') one Recurring cell. Cash Flow counts it, so the item's account moves by
+ *  the change – like a transaction – and the Balance check Difference stays put.
+ *  p = { row, item, key:'2027-01', amount } */
+function setRecurring(p) {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  return withLock_(() => {
+    const sh = ss.getSheetByName(CFG.RECURRING_SHEET);
+    if (!sh) throw new Error('No Recurring tab.');
+    const row = Number(p.row);
+    if (!(row > 5 && row <= 40)) throw new Error('Unknown row.');
+    const name = String(sh.getRange(row, 2).getDisplayValue()).trim();
+    if (name !== String(p.item || '').trim()) throw new Error('The Recurring tab changed – refresh and try again.');
+    const head = sh.getRange('G5:T5'), hv = head.getValues()[0], hd = head.getDisplayValues()[0];
+    let col = -1;
+    for (let k = 0; k < hv.length; k++) if (monthKey_(hv[k], hd[k], tz) === p.key) { col = 7 + k; break; }
+    if (col < 0) throw new Error('That month isn’t on the Recurring tab.');
+    const cell = sh.getRange(row, col);
+    if (cell.getFormula()) throw new Error('That cell is a formula in the sheet.');
+    const clear = p.amount === '' || p.amount == null;
+    const amt = clear ? 0 : round2_(p.amount);
+    if (!clear && !(amt > 0)) throw new Error('Enter the amount.');
+    const cat = String(sh.getRange(row, 3).getDisplayValue()).trim(), account = String(sh.getRange(row, 4).getDisplayValue()).trim();
+    if (cat === TR.SAVING_CAT && readTransfers_(ss, tz).rows.some(t => t.from === account && t.date.slice(0, 7) === p.key && t.notes.indexOf(TR.MONTHLY_TAG) === 0))
+      throw new Error('This month’s amount comes from the monthly transfer – edit that transfer under Accounts.');
+    const old = typeof cell.getValue() === 'number' ? cell.getValue() : 0;
+    if (clear) cell.clearContent(); else cell.setValue(amt);
+    const c = readLists_(ss).cats.filter(x => x.name === cat)[0];
+    const sign = c && c.type === 'Income' ? 1 : -1;
+    if (account) moveAccount_(ss, tz, account, 'EUR', sign * round2_(amt - old));
+    SpreadsheetApp.flush();
+    MEMO_ = {};
+    return { recurring: readRecurring_(ss, tz), old: old, amount: amt };
+  });
+}
