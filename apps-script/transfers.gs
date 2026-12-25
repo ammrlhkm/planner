@@ -124,7 +124,7 @@ function postRecurringTransfer_(ss, tz, from, key, amount, dir) {
     if (/^Total/i.test(String(d[r][0]).trim())) break;
     if (String(d[r][1]).trim() !== TR.SAVING_CAT || String(d[r][2]).trim() !== from) continue;
     const cell = sh.getRange(5 + r, 2 + k);
-    if (cell.getFormula()) return false;
+    if (cell.getFormula() && !sumParts_(cell.getFormula())) return false;   // a typed sum "=a+b" counts as a value
     const cur = v[r][k];
     if (dir > 0) { if (cur === '' || cur === 0) { cell.setValue(amount); return true; } return false; }
     if (typeof cur === 'number' && Math.abs(cur - amount) < 0.005) { cell.clearContent(); return true; }

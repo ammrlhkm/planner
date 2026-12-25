@@ -1530,7 +1530,8 @@ async function saveTransfer() {
 function openSheet(kind, extra) {
   if (kind === 'recurring') {
     const {x, ki} = extra;
-    S.sh = {kind, x, ki, key: S.data.recurring.keys[ki], amount: x.vals[ki] != null ? String(x.vals[ki]) : ''};
+    const pp = x.parts && x.parts[ki];
+    S.sh = {kind, x, ki, key: S.data.recurring.keys[ki], parts: pp ? pp.map(String) : [x.vals[ki] != null ? String(x.vals[ki]) : '']};
     renderSheet(); $('sheet').classList.add('on');
     if (H().m !== 'sheet') history.pushState({...H(), m: 'sheet', d: H().d + 1}, '');
     return;
@@ -1651,34 +1652,41 @@ async function saveRefund() {
   } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save refund'; }
 }
 
+/** Several amounts for one month (e.g. two bills under one category) are kept as a sum "=a+b" in the cell. */
+const recTotal = sh => r2(sh.parts.reduce((t, v) => t + (parseAmt(v) || 0), 0));
 function recForm() {
-  const sh = S.sh, x = sh.x, v = x.vals[sh.ki], m = S.data.cash.months.find(mm => mm.key === sh.key);
+  const sh = S.sh, x = sh.x, v = x.vals[sh.ki], m = S.data.cash.months.find(mm => mm.key === sh.key), many = sh.parts.length > 1;
   return `<div class="grab"></div><h2>${esc(x.item)}</h2>
     <div class="muted small">${esc(x.cat)} · ${esc(x.account)} · ${m ? esc(m.label) : esc(sh.key)}${x.expected ? ' · usually ' + fmt(x.expected) : ''}</div>
-    <div class="lbl" style="margin-top:14px">${isIncomeCat(x.cat) ? 'Received' : 'Paid'} this month (€)</div>
-    <input data-in="amount" inputmode="decimal" value="${esc(sh.amount)}" placeholder="${x.expected ? x.expected.toFixed(2) : '0.00'}" autocomplete="off">
-    <div class="row" style="gap:8px;margin-top:10px;justify-content:flex-start">${x.expected ? `<button class="chip" data-recq="${x.expected}">Usual ${fmt(x.expected)}</button>` : ''}
+    <div class="lbl" style="margin-top:14px">${isIncomeCat(x.cat) ? 'Received' : 'Paid'} this month (€)${many ? ' – added together' : ''}</div>
+    ${sh.parts.map((p, i) => `<div class="row" style="gap:8px;margin-bottom:8px"><input data-rp="${i}" inputmode="decimal" value="${esc(p)}" placeholder="${i === 0 && x.expected ? x.expected.toFixed(2) : '0.00'}" autocomplete="off" style="flex:1">
+      ${many ? `<button class="icon-btn" data-rpdel="${i}" aria-label="Remove this amount" style="flex:none">✕</button>` : ''}</div>`).join('')}
+    <div class="row" style="gap:8px;justify-content:flex-start;flex-wrap:wrap"><button class="chip" data-rpadd="1">+ Add amount</button>
+      ${x.expected && !many ? `<button class="chip" data-recq="${x.expected}">Usual ${fmt(x.expected)}</button>` : ''}
       ${v != null ? '<button class="chip" data-recq="">Clear – didn’t happen</button>' : ''}</div>
     <div class="hint" id="shHint">${recHint()}</div>
     <div class="grid2" style="margin-top:22px"><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="shSave">Save</button></div>`;
 }
 function recHint() {
-  const sh = S.sh, x = sh.x, old = x.vals[sh.ki] || 0, a = sh.amount === '' ? 0 : parseAmt(sh.amount);
-  if (sh.amount !== '' && !(a > 0)) return 'Enter the amount.';
-  const d = r2(a - old), sign = isIncomeCat(x.cat) ? 1 : -1;
-  if (!d) return old ? 'No change.' : 'Enter what landed – the usual amount is one tap above.';
+  const sh = S.sh, x = sh.x, old = x.vals[sh.ki] || 0, a = recTotal(sh);
+  if (sh.parts.some(p => p.trim() !== '' && !(parseAmt(p) > 0))) return 'Each amount must be more than 0.';
+  const d = r2(a - old), sign = isIncomeCat(x.cat) ? 1 : -1, many = sh.parts.filter(p => parseAmt(p) > 0).length > 1;
+  const tot = many ? `Total <b>${fmt(a)}</b> · ` : '';
+  if (!d) return tot + (old ? 'No change.' : 'Enter what landed – the usual amount is one tap below.');
   const mv = sign * d;
-  return `${esc(x.account)} <b>${mv > 0 ? '+' : '−'}${fmt(Math.abs(mv))}</b> · Cash Flow counts ${a ? fmt(a) : 'nothing'} for ${esc(x.item)} this month`;
+  return `${tot}${esc(x.account)} <b>${mv > 0 ? '+' : '−'}${fmt(Math.abs(mv))}</b> · Cash Flow counts ${a ? fmt(a) : 'nothing'} for ${esc(x.item)} this month`;
 }
 async function saveRec() {
-  const sh = S.sh, x = sh.x, a = sh.amount.trim() === '' ? '' : r2(parseAmt(sh.amount));
-  if (a !== '' && !(a > 0)) return toast('Enter the amount.', [], {err: true});
-  if ((a === '' ? null : a) === x.vals[sh.ki]) { closeSheet(); return; }
+  const sh = S.sh, x = sh.x;
+  if (sh.parts.some(p => p.trim() !== '' && !(parseAmt(p) > 0))) return toast('Each amount must be more than 0.', [], {err: true});
+  const parts = sh.parts.map(p => r2(parseAmt(p))).filter(n => n > 0), a = recTotal(sh);
+  const before = (x.parts && x.parts[sh.ki]) || (x.vals[sh.ki] != null ? [x.vals[sh.ki]] : []);
+  if (parts.join('+') === before.join('+')) { closeSheet(); return; }
   const btn = $('shSave'); btn.disabled = true; btn.textContent = 'Saving…';
   try {
-    const out = await run('setRecurring', {row: x.row, item: x.item, key: sh.key, amount: a});
+    const out = await run('setRecurring', {row: x.row, item: x.item, key: sh.key, parts});
     S.data.recurring = out.recurring; S.recOpen = true; closeSheet(); renderAll();
-    toast(a === '' ? `${esc(x.item)} cleared` : `${esc(x.item)} · ${fmt(a)} ✓`);
+    toast(!parts.length ? `${esc(x.item)} cleared` : `${esc(x.item)} · ${fmt(a)}${parts.length > 1 ? ` (${parts.length} amounts)` : ''} ✓`);
     refresh(true);   // Cash Flow totals and balances
   } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save'; }
 }
@@ -1968,7 +1976,9 @@ $('sheetPanel').addEventListener('click', e => {
     return renderSheet();
   }
   const rq = e.target.closest('[data-recq]');
-  if (rq) { S.sh.amount = rq.dataset.recq; if (rq.dataset.recq === '') return saveRec(); renderSheet(); return; }
+  if (rq) { S.sh.parts = rq.dataset.recq === '' ? [] : [rq.dataset.recq]; if (rq.dataset.recq === '') return saveRec(); renderSheet(); return; }
+  if (e.target.closest('[data-rpadd]')) { S.sh.parts.push(''); renderSheet(); const all = document.querySelectorAll('#sheetPanel [data-rp]'); all[all.length - 1].focus(); return; }
+  const rpd = e.target.closest('[data-rpdel]'); if (rpd) { S.sh.parts.splice(+rpd.dataset.rpdel, 1); renderSheet(); return; }
   if (e.target.closest('[data-act="close"]')) return closeSheet();
   if (e.target.id === 'shSave') return saveSheet();
 });
@@ -1978,6 +1988,7 @@ $('sheetPanel').addEventListener('change', e => {
   if (chk) S.sh[chk] = e.target.checked;
 });
 $('sheetPanel').addEventListener('input', e => {
+  if (S.sh && S.sh.kind === 'recurring' && e.target.dataset.rp != null) { S.sh.parts[+e.target.dataset.rp] = e.target.value; if ($('shHint')) $('shHint').innerHTML = recHint(); return; }
   const k = e.target.dataset.in; if (!k) return;
   const sh = S.sh;
   if (k === 'curOther') { const v = e.target.value.toUpperCase().replace(/[^A-Z]/g, ''); if (v.length === 3) { sh.cur = v; renderSheet(); } return; }
@@ -1987,7 +1998,7 @@ $('sheetPanel').addEventListener('input', e => {
     if (k === 'amount' && !sh.eurTouched && sh.cur !== 'EUR') { const ei = document.querySelector('#sheetPanel [data-in=eur]'); const v = refundEur(); if (ei) ei.value = v ? v.toFixed(2) : ''; }
     if ($('shHint')) $('shHint').innerHTML = refundHint(); return;
   }
-  if (sh.kind === 'recurring') { if ($('shHint')) $('shHint').innerHTML = recHint(); return; }
+  if (sh.kind === 'recurring') return;
   if (sh.kind === 'transfer') { if ($('shHint')) $('shHint').innerHTML = trHint(); return; }
   const t = tripByName(S.trip), w = wallets(t.name).find(x => x.cur === (sh.pay || sh.cur)), hint = $('shHint');
   if (!hint) return;

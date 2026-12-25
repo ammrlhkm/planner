@@ -1041,9 +1041,16 @@ function readRecurring_(ss, tz) {
     items.push({ row: 5 + r, item: item, cat: String(d[r][1]).trim(), account: String(d[r][2]).trim(),
       day: Number(v[r][3]) || 0, expected: typeof v[r][4] === 'number' ? v[r][4] : 0,
       vals: cols.map(c => typeof v[r][c.k] === 'number' && v[r][c.k] !== 0 ? v[r][c.k] : null),
-      fx: cols.map(c => !!f[r][c.k]) });
+      parts: cols.map(c => sumParts_(f[r][c.k])),
+      fx: cols.map(c => !!f[r][c.k] && !sumParts_(f[r][c.k])) });
   }
   return { keys: cols.map(c => c.key), items: items };
+}
+
+/** A cell typed as a plain sum ("=11+64.49") → [11, 64.49]; null for anything else (a real formula). */
+function sumParts_(f) {
+  const m = String(f || '').match(/^=\s*\d+(?:\.\d+)?(?:\s*\+\s*\d+(?:\.\d+)?)*\s*$/);
+  return m ? f.slice(1).split('+').map(x => Number(x.trim())) : null;
 }
 
 /** Set (or clear, amount '') one Recurring cell. Cash Flow counts it, so the item's account moves by
@@ -1064,15 +1071,20 @@ function setRecurring(p) {
     for (let k = 0; k < hv.length; k++) if (monthKey_(hv[k], hd[k], tz) === p.key) { col = 7 + k; break; }
     if (col < 0) throw new Error('That month isn’t on the Recurring tab.');
     const cell = sh.getRange(row, col);
-    if (cell.getFormula()) throw new Error('That cell is a formula in the sheet.');
-    const clear = p.amount === '' || p.amount == null;
-    const amt = clear ? 0 : round2_(p.amount);
+    if (cell.getFormula() && !sumParts_(cell.getFormula())) throw new Error('That cell is a formula in the sheet.');
+    // several amounts (p.parts) are kept as a sum "=a+b+c", like typing them in the sheet
+    const parts = Array.isArray(p.parts) ? p.parts.map(x => round2_(x)).filter(x => x) : null;
+    if (parts && parts.some(x => !(x > 0))) throw new Error('Each amount must be more than 0.');
+    const clear = parts ? !parts.length : p.amount === '' || p.amount == null;
+    const amt = clear ? 0 : parts ? round2_(parts.reduce((a, b) => a + b, 0)) : round2_(p.amount);
     if (!clear && !(amt > 0)) throw new Error('Enter the amount.');
     const cat = String(sh.getRange(row, 3).getDisplayValue()).trim(), account = String(sh.getRange(row, 4).getDisplayValue()).trim();
     if (cat === TR.SAVING_CAT && readTransfers_(ss, tz).rows.some(t => t.from === account && t.date.slice(0, 7) === p.key && t.notes.indexOf(TR.MONTHLY_TAG) === 0))
       throw new Error('This month’s amount comes from the monthly transfer – edit that transfer under Accounts.');
     const old = typeof cell.getValue() === 'number' ? cell.getValue() : 0;
-    if (clear) cell.clearContent(); else cell.setValue(amt);
+    if (clear) cell.clearContent();
+    else if (parts && parts.length > 1) cell.setFormula('=' + parts.join('+'));
+    else cell.setValue(amt);
     const c = readLists_(ss).cats.filter(x => x.name === cat)[0];
     const sign = c && c.type === 'Income' ? 1 : -1;
     if (account) moveAccount_(ss, tz, account, 'EUR', sign * round2_(amt - old));
