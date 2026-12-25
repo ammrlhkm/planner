@@ -146,7 +146,10 @@ function addTx(p) {
   const trip = String(p.trip || '').trim();
 
   checkDate_(p.date);
-  if (!(amount > 0)) throw new Error('Amount must be more than 0.');
+  // A refund (part of a payment coming back) is a negative line in the same category: it lowers the
+  // cost there and puts the money back on the account.
+  if (p.refund ? !(amount < 0) : !(amount > 0)) throw new Error(p.refund ? 'Enter the refund.' : 'Amount must be more than 0.');
+  if (p.refund && p.account === 'Swile') throw new Error('Pick the account the refund came into (not Swile).');
   if (!item) throw new Error('Item is empty.');
   if (!L.cats.some(c => c.name === p.cat)) throw new Error('Unknown category: ' + p.cat);
   if (L.accounts.indexOf(p.account) < 0) throw new Error('Unknown account: ' + p.account);

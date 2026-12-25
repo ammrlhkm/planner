@@ -1,6 +1,6 @@
 // Keeps the app's own files on the phone so it opens instantly and offline.
 // Your data is never cached here – it always goes straight to your sheet.
-const CACHE = 'planner-v16';
+const CACHE = 'planner-v17';
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'apple-touch-icon.png'];
 
 self.addEventListener('install', e => {
