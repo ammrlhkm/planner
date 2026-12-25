@@ -1040,7 +1040,7 @@ function readRecurring_(ss, tz) {
     if (!item || !String(d[r][1]).trim()) continue;
     items.push({ row: 5 + r, item: item, cat: String(d[r][1]).trim(), account: String(d[r][2]).trim(),
       day: Number(v[r][3]) || 0, expected: typeof v[r][4] === 'number' ? v[r][4] : 0,
-      vals: cols.map(c => typeof v[r][c.k] === 'number' && v[r][c.k] !== 0 ? v[r][c.k] : null),
+      vals: cols.map(c => typeof v[r][c.k] === 'number' ? v[r][c.k] : null),   // 0 = logged, nothing this month
       parts: cols.map(c => sumParts_(f[r][c.k])),
       fx: cols.map(c => !!f[r][c.k] && !sumParts_(f[r][c.k])) });
   }
@@ -1073,11 +1073,12 @@ function setRecurring(p) {
     const cell = sh.getRange(row, col);
     if (cell.getFormula() && !sumParts_(cell.getFormula())) throw new Error('That cell is a formula in the sheet.');
     // several amounts (p.parts) are kept as a sum "=a+b+c", like typing them in the sheet
-    const parts = Array.isArray(p.parts) ? p.parts.map(x => round2_(x)).filter(x => x) : null;
-    if (parts && parts.some(x => !(x > 0))) throw new Error('Each amount must be more than 0.');
+    let parts = Array.isArray(p.parts) ? p.parts.filter(x => x !== '' && x != null).map(x => round2_(x)) : null;
+    if (parts && parts.some(x => !(x >= 0))) throw new Error('Amounts can’t be negative.');
+    if (parts && parts.length > 1) { parts = parts.filter(x => x > 0); if (!parts.length) parts = [0]; }
     const clear = parts ? !parts.length : p.amount === '' || p.amount == null;
     const amt = clear ? 0 : parts ? round2_(parts.reduce((a, b) => a + b, 0)) : round2_(p.amount);
-    if (!clear && !(amt > 0)) throw new Error('Enter the amount.');
+    if (!clear && !(amt >= 0)) throw new Error('Enter the amount.');
     const cat = String(sh.getRange(row, 3).getDisplayValue()).trim(), account = String(sh.getRange(row, 4).getDisplayValue()).trim();
     if (cat === TR.SAVING_CAT && readTransfers_(ss, tz).rows.some(t => t.from === account && t.date.slice(0, 7) === p.key && t.notes.indexOf(TR.MONTHLY_TAG) === 0))
       throw new Error('This month’s amount comes from the monthly transfer – edit that transfer under Accounts.');

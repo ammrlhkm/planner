@@ -976,7 +976,7 @@ function recurringCard(key, st) {
   const inc = n => isIncomeCat(n);
   const row = x => {
     const v = x.vals[ki], due = v == null && x.expected && (past || x.day <= today);
-    const sub = [esc(x.account), x.day ? 'day ' + x.day : ''].filter(Boolean).join(' · ') + (v == null ? (due ? ' · <span style="color:var(--amber)">not logged yet</span>' : ' · expected') : '');
+    const sub = [esc(x.account), x.day ? 'day ' + x.day : ''].filter(Boolean).join(' · ') + (v == null ? (due ? ' · <span style="color:var(--amber)">not logged yet</span>' : ' · expected') : v === 0 ? ' · none this month' : '');
     return `<div class="li" data-rec="${x.row}"><div class="row">${avatar(x.cat)}<div class="mid"><div class="t">${esc(x.item)}</div><div class="s">${sub}</div></div>
       <div class="a num ${v != null && inc(x.cat) ? 'pos' : ''}" style="${v == null ? 'color:var(--faint);font-weight:500' : ''}">${v != null ? (inc(x.cat) ? '+' : '') + fmt(v) : fmt(x.expected)}</div></div></div>`;
   };
@@ -1663,30 +1663,34 @@ function recForm() {
       ${many ? `<button class="icon-btn" data-rpdel="${i}" aria-label="Remove this amount" style="flex:none">✕</button>` : ''}</div>`).join('')}
     <div class="row" style="gap:8px;justify-content:flex-start;flex-wrap:wrap"><button class="chip" data-rpadd="1">+ Add amount</button>
       ${x.expected && !many ? `<button class="chip" data-recq="${x.expected}">Usual ${fmt(x.expected)}</button>` : ''}
-      ${v != null ? '<button class="chip" data-recq="">Clear – didn’t happen</button>' : ''}</div>
+      ${v !== 0 ? '<button class="chip" data-recq="0">None this month (€0)</button>' : ''}
+      ${v != null ? '<button class="chip" data-recq="">Clear</button>' : ''}</div>
     <div class="hint" id="shHint">${recHint()}</div>
     <div class="grid2" style="margin-top:22px"><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="shSave">Save</button></div>`;
 }
 function recHint() {
   const sh = S.sh, x = sh.x, old = x.vals[sh.ki] || 0, a = recTotal(sh);
-  if (sh.parts.some(p => p.trim() !== '' && !(parseAmt(p) > 0))) return 'Each amount must be more than 0.';
+  if (sh.parts.some(p => p.trim() !== '' && !(parseAmt(p) >= 0))) return 'Amounts can’t be negative.';
+  if (!sh.parts.some(p => p.trim() !== '')) return x.vals[sh.ki] != null ? 'Empty: the month goes back to “not logged yet”.' : 'Enter what landed – 0 if nothing this month.';
   const d = r2(a - old), sign = isIncomeCat(x.cat) ? 1 : -1, many = sh.parts.filter(p => parseAmt(p) > 0).length > 1;
   const tot = many ? `Total <b>${fmt(a)}</b> · ` : '';
-  if (!d) return tot + (old ? 'No change.' : 'Enter what landed – the usual amount is one tap below.');
+  if (!d) return tot + (x.vals[sh.ki] != null ? (a === 0 ? '€0 – logged as nothing this month.' : 'No change.') : a === 0 ? '€0 – logged as nothing this month.' : 'Enter what landed.');
   const mv = sign * d;
   return `${tot}${esc(x.account)} <b>${mv > 0 ? '+' : '−'}${fmt(Math.abs(mv))}</b> · Cash Flow counts ${a ? fmt(a) : 'nothing'} for ${esc(x.item)} this month`;
 }
 async function saveRec() {
   const sh = S.sh, x = sh.x;
-  if (sh.parts.some(p => p.trim() !== '' && !(parseAmt(p) > 0))) return toast('Each amount must be more than 0.', [], {err: true});
-  const parts = sh.parts.map(p => r2(parseAmt(p))).filter(n => n > 0), a = recTotal(sh);
+  if (sh.parts.some(p => p.trim() !== '' && !(parseAmt(p) >= 0))) return toast('Amounts can’t be negative.', [], {err: true});
+  let parts = sh.parts.filter(p => p.trim() !== '').map(p => r2(parseAmt(p)));
+  if (parts.length > 1) { parts = parts.filter(n => n > 0); if (!parts.length) parts = [0]; }
+  const a = recTotal(sh);
   const before = (x.parts && x.parts[sh.ki]) || (x.vals[sh.ki] != null ? [x.vals[sh.ki]] : []);
   if (parts.join('+') === before.join('+')) { closeSheet(); return; }
   const btn = $('shSave'); btn.disabled = true; btn.textContent = 'Saving…';
   try {
     const out = await run('setRecurring', {row: x.row, item: x.item, key: sh.key, parts});
     S.data.recurring = out.recurring; S.recOpen = true; closeSheet(); renderAll();
-    toast(!parts.length ? `${esc(x.item)} cleared` : `${esc(x.item)} · ${fmt(a)}${parts.length > 1 ? ` (${parts.length} amounts)` : ''} ✓`);
+    toast(!parts.length ? `${esc(x.item)} cleared` : a === 0 ? `${esc(x.item)} · none this month ✓` : `${esc(x.item)} · ${fmt(a)}${parts.length > 1 ? ` (${parts.length} amounts)` : ''} ✓`);
     refresh(true);   // Cash Flow totals and balances
   } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save'; }
 }
@@ -1976,7 +1980,7 @@ $('sheetPanel').addEventListener('click', e => {
     return renderSheet();
   }
   const rq = e.target.closest('[data-recq]');
-  if (rq) { S.sh.parts = rq.dataset.recq === '' ? [] : [rq.dataset.recq]; if (rq.dataset.recq === '') return saveRec(); renderSheet(); return; }
+  if (rq) { S.sh.parts = rq.dataset.recq === '' ? [] : [rq.dataset.recq]; if (rq.dataset.recq === '' || rq.dataset.recq === '0') return saveRec(); renderSheet(); return; }
   if (e.target.closest('[data-rpadd]')) { S.sh.parts.push(''); renderSheet(); const all = document.querySelectorAll('#sheetPanel [data-rp]'); all[all.length - 1].focus(); return; }
   const rpd = e.target.closest('[data-rpdel]'); if (rpd) { S.sh.parts.splice(+rpd.dataset.rpdel, 1); renderSheet(); return; }
   if (e.target.closest('[data-act="close"]')) return closeSheet();
