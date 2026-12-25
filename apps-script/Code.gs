@@ -152,11 +152,30 @@ function addTx(p) {
   // cost there and puts the money back on the account.
   if (p.refund ? !(amount < 0) : !(amount > 0)) throw new Error(p.refund ? 'Enter the refund.' : 'Amount must be more than 0.');
   if (p.refund && p.account === 'Swile') throw new Error('Pick the account the refund came into (not Swile).');
+  // Refund into a non-€ account (RM into CIMB …): that account moves in Net Worth; in Transactions the
+  // category gets −€ and "Transfer to MYR" +€ on a € account, which cancel out there (like a settle-up).
+  const into = p.refund && p.into ? String(p.into) : '';
+  let icur = '';
+  if (into) {
+    icur = accountCur_(ss, L, into);
+    if (!icur || icur === 'EUR') throw new Error('Pick the account the refund came into.');
+    if (!(Number(p.received) > 0)) throw new Error('Enter the amount received in ' + icur + '.');
+    if (!L.cats.some(c => c.name === TR.SAVING_CAT)) throw new Error('Category "' + TR.SAVING_CAT + '" is missing in Settings.');
+  }
   if (!item) throw new Error('Item is empty.');
   if (!L.cats.some(c => c.name === p.cat)) throw new Error('Unknown category: ' + p.cat);
   if (L.accounts.indexOf(p.account) < 0) throw new Error('Unknown account: ' + p.account);
   if (trip && L.tripNames.indexOf(trip) < 0) throw new Error('Unknown trip: ' + trip);
 
+  if (into) return withLock_(() => once_(p.cid, () => {
+    const ref = Utilities.getUuid().replace(/-/g, '').slice(0, 8), rec = round2_(p.received), via = L.accounts[0];
+    const t1 = writeTx_(ss, tz, { date: p.date, cat: p.cat, item: item, amount: amount, account: via, trip: trip,
+      notes: String(p.notes || '').trim() + ' · received ' + icur + ' ' + rec.toFixed(2) + ' into ' + into + ' · ref ' + ref });
+    writeTx_(ss, tz, { date: p.date, cat: TR.SAVING_CAT, item: 'Refund → ' + into, amount: -amount, account: via, trip: '',
+      notes: 'Refund · into ' + into + ' · ref ' + ref });
+    moveAccount_(ss, tz, into, icur, rec);
+    return t1;
+  }));
   return withLock_(() => once_(p.cid, () =>
     writeTx_(ss, tz, { date: p.date, cat: p.cat, item: item, amount: amount, account: p.account, trip: trip, notes: String(p.notes || '').trim() })));
 }
@@ -179,6 +198,16 @@ function deleteTx(row, expect) {
     }
     if (/\bref [0-9a-z]{4,}/i.test(cur.notes) && /^Transfer\b/.test(cur.notes)) {
       throw new Error('This is part of a transfer – delete the transfer instead.');
+    }
+    if (/^Refund · into .* · ref \w+$/.test(cur.notes)) throw new Error('This is part of a refund – delete the refund line instead.');
+    const m = cur.notes.match(/^Refund of .* · received ([A-Z]{3}) ([\d.]+) into (.+) · ref (\w+)$/);
+    if (m) {   // refund into a non-€ account: remove its pair line and take the money back off the account
+      const pair = t.rows.filter(r => r.notes === 'Refund · into ' + m[3] + ' · ref ' + m[4])[0];
+      const rows = [row].concat(pair ? [pair.row] : []).sort((a, b) => b - a);
+      let last = t.last;
+      rows.forEach(r => { deleteTxRow_(ss, r, last); last--; });
+      moveAccount_(ss, tz, m[3], m[1], -Number(m[2]));
+      return true;
     }
     deleteTxRow_(ss, row, t.last);
     return true;
@@ -351,7 +380,7 @@ function addTripEntry(p) {
         tx({ cat: TR.SAVING_CAT, item: what + ' → ' + p.account, amount: back ? eur : -eur, account: via, trip: '', notes: linkNote });
       }
     } else {
-      put({ type: type, item: item, cat: '', amount: amt, notes: notes });   // Adjust
+      put({ type: type, item: item, cat: p.refund ? p.cat || '' : '', amount: amt, notes: notes });   // Adjust (a refund into the cash: −)
     }
     SpreadsheetApp.flush();
     return { entry: entries[0] || null, entries: entries, tx: txs[0] || null, txs: txs };

@@ -99,6 +99,7 @@ select{background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),
 /* option grid (categories, accounts, currencies) */
 .opts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 .opts.c3{grid-template-columns:repeat(3,1fr)}
+.opts.c4{grid-template-columns:repeat(4,1fr)} .opts.c4 .opt{text-align:center}
 .opt{min-height:46px;padding:10px 13px;border-radius:13px;border:1.5px solid transparent;background:var(--field);font-size:14px;font-weight:520;text-align:left;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .opt:active{transform:scale(.97)}
@@ -1092,8 +1093,18 @@ function byDay(rows, render, total) {
 const isRefund = t => t.amount < 0 && /^Refund of /.test(t.notes || '');
 const isIncomeCat = name => { const c = catByName(name); return !!c && c.type === 'Income'; };
 const refundTag = t => 'Refund of ' + t.item + ' · ' + t.date;
-/** What has already come back for a payment. */
-const refundedFor = t => r2(S.data.tx.filter(x => isRefund(x) && x.notes.indexOf(refundTag(t)) === 0).reduce((a, x) => a - x.amount, 0));
+/** What has already come back for a payment, in the payment's currency (refunds in other currencies don't count). */
+function refundedFor(o) {
+  const tag = refundTag(o);
+  let n = 0;
+  S.data.tx.filter(x => isRefund(x) && x.notes.indexOf(tag) === 0).forEach(x => {
+    const m = x.notes.match(/ · received ([A-Z]{3}) ([\d.]+)/);
+    const cur = m ? m[1] : 'EUR', a = m ? Number(m[2]) : -x.amount;
+    if (cur === (o.cur || 'EUR')) n += a;
+  });
+  S.data.tripLog.filter(e => e.type === 'Adjust' && (e.notes || '').indexOf(tag) === 0 && e.cur === (o.cur || 'EUR')).forEach(e => n -= e.amount);
+  return r2(n);
+}
 
 function txRow(t) {
   const key = 'tx' + (t.row || t.pending || t.cid), open = S.open === key && !t.saving;
@@ -1105,6 +1116,7 @@ function txRow(t) {
         : isSplitPart(t) ? '<span>My share of a split bill – change it in Trips.</span>'
         : isLinked(t) ? (/^Transfer\b/.test(t.notes) ? '<span>Part of a transfer – delete it under Accounts in Month.</span>' : '<span>Exchange from a trip wallet – change it in Trips.</span>')
         : S.confirm === key ? `<button class="btn small danger" data-deltx="${t.row}">Delete</button><button class="btn small" data-act="cancel">Cancel</button>`
+        : /^Refund · into /.test(t.notes || '') ? '<span>Part of a refund into another currency – delete the refund line.</span>'
         : isRefund(t) ? `<button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`
         : `<button class="btn small" data-edit="${t.row}">Edit</button>${t.amount > 0 && !isIncomeCat(t.cat) ? `<button class="btn small" data-refund="${t.row}">Refund…</button>` : `<button class="btn small" data-dup="${t.row}">Log again</button>`}<button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
   }
@@ -1186,7 +1198,7 @@ function tripStats(t) {
   S.data.tripLog.filter(e => e.trip === t.name).forEach(e => {
     if (e.type === 'Spend' || e.type === 'Adjust') {
       const v = fromAccount(e) && e.eur ? e.eur : eurOf(ws, e.cur, cents(e.amount));
-      if (v != null) add(e.type === 'Spend' ? e.cat || 'Other' : 'Cash count difference', v);
+      if (v != null) add(e.type === 'Spend' ? e.cat || 'Other' : /^Refund of /.test(e.notes || '') ? e.cat || 'Refunds' : 'Cash count difference', v);
     }
     if (e.type === 'Settle') {
       const R = settleEur(e), X = eurOf(ws, e.cur, cents(Math.abs(e.amount)));
@@ -1393,7 +1405,9 @@ function tlRow(e, ws) {
     small = e.account ? (inn ? '<span class="pos">+' : '−') + fmtAny(e.eur, acctCur(e.account)) + (inn ? '</span>' : '') : '≈ ' + fmt(settleEur(e)); }
   if (e.type === 'Exchange') { title = `Exchanged € → ${esc(e.cur)}`; av = avatar('Travel', I.swap); sub = `from ${esc(e.account)} · 1 € = ${(e.amount / e.eur).toFixed(4)}`; amt = `<span class="pos">+${fmtC(e.amount, e.cur)}</span>`; small = '−' + fmt(e.eur); }
   if (e.type === 'Reconvert') { title = `Reconverted ${esc(e.cur)} → €`; av = avatar('Travel', I.back); sub = `to ${esc(e.account)} · 1 € = ${(e.amount / e.eur).toFixed(4)}`; amt = '−' + fmtC(e.amount, e.cur); small = '<span class="pos">+' + fmt(e.eur) + '</span>'; }
-  if (e.type === 'Adjust') { av = avatar('Adjust', '±'); sub = `${e.amount > 0 ? 'Missing' : 'Extra'} ${esc(e.cur)} cash`; amt = fmtC(e.amount, e.cur); small = w ? '≈ ' + fmt(w.toEur(cents(e.amount))) : ''; }
+  if (e.type === 'Adjust' && /^Refund of /.test(e.notes || '')) { av = avatar(e.cat || 'Travel', I.back); sub = `${esc(e.cat || 'Refund')} · back into ${esc(e.cur)} cash`;
+    amt = `<span class="pos">+${fmtC(-e.amount, e.cur)}</span>`; small = w ? '≈ ' + fmt(w.toEur(cents(-e.amount))) : ''; }
+  else if (e.type === 'Adjust') { av = avatar('Adjust', '±'); sub = `${e.amount > 0 ? 'Missing' : 'Extra'} ${esc(e.cur)} cash`; amt = fmtC(e.amount, e.cur); small = w ? '≈ ' + fmt(w.toEur(cents(e.amount))) : ''; }
   if (e.pending) sub += ' · <span class="pend">waiting to sync</span>';
   let more = '';
   if (open) {
@@ -1402,7 +1416,7 @@ function tlRow(e, ws) {
       ${grp ? 'Deleting removes the whole split bill / settle-up, with its Transactions lines.' : ''}
       <div class="row">${e.pending ? `<button class="btn small" data-unq="${esc(e.pending)}" style="color:var(--bad)">Remove</button>`
         : S.confirm === key ? `<button class="btn small danger" data-deltl="${e.row}">Delete${grp ? ' all' : ''}</button><button class="btn small" data-act="cancel">Cancel</button>`
-        : `${tripParams(e) ? `<button class="btn small" data-edtl="${e.row}">Edit</button>` : ''}<button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
+        : `${tripParams(e) ? `<button class="btn small" data-edtl="${e.row}">Edit</button>` : ''}${e.type === 'Spend' && !viaSplitwise(e) && !tlGroup(e) ? `<button class="btn small" data-rftl="${e.row}">Refund…</button>` : ''}<button class="btn small" data-ask="${key}" style="color:var(--bad)">Delete…</button>`}</div></div>`;
   }
   return `<div class="li" data-open="${key}"><div class="row">${av}<div class="mid"><div class="t">${title}</div><div class="s">${sub}</div></div>
     <div class="a num">${amt}<small>${small}</small></div></div>${more}</div>`;
@@ -1522,8 +1536,10 @@ function openSheet(kind, extra) {
     return;
   }
   if (kind === 'refund') {
-    const t = extra, acc = t.account === 'Swile' ? (S.data.lists.accounts.find(a => a !== 'Swile') || 'BP') : t.account;
-    S.sh = {kind, tx: t, date: today(), notes: '', amount: '', account: acc};
+    const t = extra, o = t.type ? {item: t.item, cat: t.cat, date: t.date, trip: t.trip, account: '', amount: t.amount, cur: t.cur}   // trip spend
+      : {item: t.item, cat: t.cat, date: t.date, trip: t.trip || '', account: t.account, amount: t.amount, cur: 'EUR'};
+    S.sh = {kind, tx: o, date: today(), notes: '', amount: '', eur: '', eurTouched: false, cur: o.cur, to: ''};
+    S.sh.to = refundDests()[0].id;
     renderSheet(); $('sheet').classList.add('on');
     if (H().m !== 'sheet') history.pushState({...H(), m: 'sheet', d: H().d + 1}, '');
     return;
@@ -1558,32 +1574,81 @@ function hideSheet() { $('sheet').classList.remove('on'); S.sh = null; }
 /** Close via history so the phone's back gesture and the Cancel button stay in step. */
 function closeSheet() { hideSheet(); if (H().m === 'sheet') history.back(); }
 
+/** Where a refund in the chosen currency can land: the trip's cash wallet in it, accounts in it, then € accounts. */
+function refundDests() {
+  const sh = S.sh, o = sh.tx, cur = sh.cur, out = [];
+  if (o.trip && cur !== 'EUR' && wallets(o.trip).some(w => w.cur === cur)) out.push({id: '@cash', label: cur + ' cash wallet', cur, cash: true});
+  if (cur !== 'EUR') transferAccounts().filter(a => a.cur === cur && !/^Splitwise\b/.test(a.name)).forEach(a => out.push({id: a.name, label: a.name, cur}));
+  const pay = S.data.lists.accounts.filter(a => a !== 'Swile');
+  const first = o.account && o.account !== 'Swile' && pay.includes(o.account) ? [o.account] : [];
+  first.concat(pay.filter(a => !first.includes(a))).forEach(a => out.push({id: a, label: a, cur: 'EUR'}));
+  return out;
+}
+const refundDest = () => { const D = refundDests(); return D.find(d => d.id === S.sh.to) || D[0]; };
+/** € value of the refund: typed, or worked out from the trip wallet / Net Worth rate. */
+function refundEur() {
+  const sh = S.sh, a = parseAmt(sh.amount);
+  if (sh.cur === 'EUR') return a > 0 ? r2(a) : 0;
+  if (sh.eurTouched) return r2(parseAmt(sh.eur)) || 0;
+  const v = a > 0 ? eurOf(sh.tx.trip ? wallets(sh.tx.trip) : [], sh.cur, cents(a)) : null;
+  return v != null ? r2(v) : 0;
+}
 function refundForm() {
-  const sh = S.sh, t = sh.tx, back = refundedFor(t), left = r2(t.amount - back);
+  const sh = S.sh, o = sh.tx, back = refundedFor(o), D = refundDests(), d = refundDest();
+  const curs = [...new Set(['EUR', o.cur, ...(o.trip ? wallets(o.trip).map(w => w.cur) : []), 'MYR', sh.cur])];
+  const sym = c => c === 'EUR' ? '€' : c === 'MYR' ? 'RM' : c;
+  const auto = refundEur();
   return `<div class="grab"></div><h2>Refund</h2>
-    <div class="muted small">${esc(t.item)} · ${esc(t.cat)} · paid ${fmt(t.amount)} on ${shortDate(t.date)}${back ? ` · ${fmt(back)} already refunded` : ''}</div>
-    <div class="lbl" style="margin-top:14px">Amount refunded (€)</div><input data-in="amount" inputmode="decimal" value="${esc(sh.amount)}" placeholder="${left.toFixed(2)}">
-    <div class="lbl">Came back into</div><div class="opts c3">${S.data.lists.accounts.filter(a => a !== 'Swile')
-      .map(a => `<button class="opt ${sh.account === a ? 'on' : ''}" data-k="account" data-v="${esc(a)}">${esc(a)}</button>`).join('')}</div>
+    <div class="muted small">${esc(o.item)} · ${esc(o.cat)} · paid ${money(o.amount, o.cur)} on ${shortDate(o.date)}${back ? ` · ${money(back, o.cur)} already refunded` : ''}</div>
+    <div class="lbl" style="margin-top:14px">Currency of the refund</div>
+    <div class="opts c4">${curs.map(c => `<button class="opt ${sh.cur === c ? 'on' : ''}" data-k="cur" data-v="${c}">${sym(c)}</button>`).join('')}</div>
+    <div class="lbl">Amount refunded (${esc(sym(sh.cur))})</div><input data-in="amount" inputmode="decimal" value="${esc(sh.amount)}" placeholder="${sh.cur === o.cur ? r2(o.amount - back).toFixed(2) : '0.00'}" autocomplete="off">
+    ${sh.cur !== 'EUR' ? `<div class="lbl">Worth in € <span class="muted small" style="font-weight:400">– what the cost goes down by</span></div>
+      <input data-in="eur" inputmode="decimal" value="${esc(sh.eurTouched ? sh.eur : auto ? auto.toFixed(2) : '')}" placeholder="0.00" autocomplete="off">` : ''}
+    <div class="lbl">Came back into</div>
+    <div class="opts c3">${D.map(x => `<button class="opt ${x.id === d.id ? 'on' : ''}" data-k="to" data-v="${esc(x.id)}">${esc(x.label)}${x.cur !== sh.cur ? `<small>in €</small>` : ''}</button>`).join('')}</div>
     <div class="hint" id="shHint">${refundHint()}</div>
     <div class="grid2"><div><div class="lbl">Date received</div><input type="date" data-in="date" value="${sh.date}"></div>
     <div><div class="lbl">Notes</div><input data-in="notes" value="${esc(sh.notes)}" placeholder="Optional"></div></div>
     <div class="grid2" style="margin-top:22px"><button class="btn" data-act="close">Cancel</button><button class="btn primary" id="shSave">Save refund</button></div>`;
 }
 function refundHint() {
-  const sh = S.sh, t = sh.tx, left = r2(t.amount - refundedFor(t)), a = parseAmt(sh.amount);
-  if (!(a > 0)) return `Only part came back? Enter what you received – ${fmt(left)} at most.`;
-  if (a > left + 0.001) return `<span style="color:var(--bad)">More than the ${fmt(left)} left to refund.</span>`;
-  return `${esc(sh.account)} <b>+${fmt(a)}</b> · ${esc(t.cat)}${t.trip ? ' (' + esc(t.trip) + ')' : ''} cost becomes <b>${fmt(r2(left - a))}</b>${r2(left - a) > 0 ? ' – what you lost' : ''}`;
+  const sh = S.sh, o = sh.tx, a = parseAmt(sh.amount), d = refundDest(), e = refundEur();
+  const left = r2(o.amount - refundedFor(o));
+  if (!(a > 0)) return sh.cur === o.cur ? `Only part came back? Enter what you received – ${money(left, o.cur)} at most.` : 'Enter what you received.';
+  if (sh.cur === o.cur && a > left + 0.001) return `<span style="color:var(--bad)">More than the ${money(left, o.cur)} left to refund.</span>`;
+  if (sh.cur !== 'EUR' && !(e > 0)) return 'Enter what it’s worth in €.';
+  const into = d.cash ? `the ${esc(sh.cur)} wallet <b>+${money(a, sh.cur)}</b>` : d.cur === 'EUR' ? `${esc(d.label)} <b>+${fmt(e)}</b>` : `${esc(d.label)} <b>+${money(a, sh.cur)}</b> (Net Worth)`;
+  return `${into} · ${esc(o.cat)}${o.trip ? ' (' + esc(o.trip) + ')' : ''} cost goes down by <b>${fmt(e)}</b>`;
 }
 async function saveRefund() {
-  const sh = S.sh, t = sh.tx, a = r2(parseAmt(sh.amount)), left = r2(t.amount - refundedFor(t));
+  const sh = S.sh, o = sh.tx, a = r2(parseAmt(sh.amount)), d = refundDest(), e = refundEur();
+  const left = r2(o.amount - refundedFor(o));
   if (!(a > 0)) return toast('Enter the amount refunded.', [], {err: true});
-  if (a > left + 0.001) return toast(`Only ${fmt(left)} left to refund.`, [], {err: true});
-  const p = {date: sh.date, cat: t.cat, item: 'Refund · ' + t.item, amount: -a, account: sh.account, trip: t.trip || '', refund: true,
-    notes: refundTag(t) + (sh.notes.trim() ? ' · ' + sh.notes.trim() : '')};
-  closeSheet(); S.open = null;
-  addTxFlow(p);
+  if (sh.cur === o.cur && a > left + 0.001) return toast(`Only ${money(left, o.cur)} left to refund.`, [], {err: true});
+  if (!(e > 0)) return toast('Enter what it’s worth in €.', [], {err: true});
+  const note = refundTag(o) + (sh.notes.trim() ? ' · ' + sh.notes.trim() : '');
+  const btn = $('shSave');
+  if (d.cash) {   // back into the trip's cash: a negative Adjust line in that wallet
+    const p = {date: sh.date, trip: o.trip, type: 'Adjust', cur: sh.cur, amount: -a, item: 'Refund · ' + o.item, cat: o.cat, refund: true, notes: note};
+    btn.disabled = true; btn.textContent = 'Saving…';
+    try { const out = await send('addTripEntry', p, localTrip(p)); closeSheet(); S.open = null;
+      if (!out.queued) (out.res.entries || [out.res.entry]).filter(Boolean).forEach(x => S.data.tripLog.push(x));
+      renderAll(); toast(`Refund ${money(a, sh.cur)} · ${esc(sh.cur)} wallet ✓`); softRefresh();
+    } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save refund'; }
+    return;
+  }
+  const foreign = sh.cur !== 'EUR' ? ` · received ${sh.cur} ${a.toFixed(2)}` : '';
+  if (d.cur === 'EUR') {
+    closeSheet(); S.open = null;
+    return addTxFlow({date: sh.date, cat: o.cat, item: 'Refund · ' + o.item, amount: -e, account: d.id, trip: o.trip || '', refund: true, notes: note + foreign});
+  }
+  btn.disabled = true; btn.textContent = 'Saving…';   // into a non-€ account (RM into CIMB …)
+  try {
+    await run('addTx', {cid: uid(), date: sh.date, cat: o.cat, item: 'Refund · ' + o.item, amount: -e, account: S.data.lists.accounts[0], trip: o.trip || '',
+      refund: true, into: d.id, received: a, notes: note});
+    closeSheet(); S.open = null; toast(`Refund ${money(a, sh.cur)} into ${esc(d.label)} ✓`); refresh(true);
+  } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save refund'; }
 }
 
 function recForm() {
@@ -1803,7 +1868,7 @@ function localTrip(p) {
     if (acctCur(p.account) === 'EUR') tx({cat: 'Travel', item: 'Splitwise settle-up', amount: inn ? -p.received : p.received, account: p.account});
     else { tx({cat: 'Travel', item: 'Splitwise settle-up → ' + p.account, amount: inn ? -p.eur : p.eur, account: acc0});
       tx({cat: 'Transfer to MYR', item: 'Splitwise settle-up → ' + p.account, amount: inn ? p.eur : -p.eur, account: acc0, trip: ''}); }
-  } else ent({type: p.type, item: p.item || 'Cash count difference', amount: p.amount});
+  } else ent({type: p.type, item: p.item || 'Cash count difference', amount: p.amount, cat: p.refund ? p.cat || '' : ''});
   return {entries: E, txs: T};
 }
 
@@ -1899,6 +1964,7 @@ $('sheetPanel').addEventListener('click', e => {
     const k = b.dataset.k, v = b.dataset.v;
     if (k === 'rcur') { S.sh.cur = v; const w = wallets(S.trip).find(x => x.cur === v); S.sh.amount = (w.balance / 100).toFixed(2); }
     else S.sh[k] = v;
+    if (S.sh.kind === 'refund' && k === 'cur') { S.sh.eurTouched = false; S.sh.eur = ''; S.sh.to = refundDests()[0].id; }
     return renderSheet();
   }
   const rq = e.target.closest('[data-recq]');
@@ -1916,7 +1982,11 @@ $('sheetPanel').addEventListener('input', e => {
   const sh = S.sh;
   if (k === 'curOther') { const v = e.target.value.toUpperCase().replace(/[^A-Z]/g, ''); if (v.length === 3) { sh.cur = v; renderSheet(); } return; }
   sh[k] = e.target.value;
-  if (sh.kind === 'refund') { if ($('shHint')) $('shHint').innerHTML = refundHint(); return; }
+  if (sh.kind === 'refund') {
+    if (k === 'eur') sh.eurTouched = true;
+    if (k === 'amount' && !sh.eurTouched && sh.cur !== 'EUR') { const ei = document.querySelector('#sheetPanel [data-in=eur]'); const v = refundEur(); if (ei) ei.value = v ? v.toFixed(2) : ''; }
+    if ($('shHint')) $('shHint').innerHTML = refundHint(); return;
+  }
   if (sh.kind === 'recurring') { if ($('shHint')) $('shHint').innerHTML = recHint(); return; }
   if (sh.kind === 'transfer') { if ($('shHint')) $('shHint').innerHTML = trHint(); return; }
   const t = tripByName(S.trip), w = wallets(t.name).find(x => x.cur === (sh.pay || sh.cur)), hint = $('shHint');
@@ -2371,6 +2441,7 @@ async function listClick(e) {
   const ed = e.target.closest('[data-edit]'); if (ed) { const t = S.data.tx.find(x => x.row === +ed.dataset.edit); if (t) startEdit(t); return; }
   const unq = e.target.closest('[data-unq]'); if (unq) return unqueue(unq.dataset.unq);
   const ask = e.target.closest('[data-ask]'); if (ask) { S.confirm = ask.dataset.ask; return rerender(); }
+  const rft = e.target.closest('[data-rftl]'); if (rft) { const x = S.data.tripLog.find(r => r.row === +rft.dataset.rftl); if (x) openSheet('refund', x); return; }
   const rf = e.target.closest('[data-refund]'); if (rf) { const t = S.data.tx.find(x => x.row === +rf.dataset.refund); if (t) openSheet('refund', t); return; }
   const dup = e.target.closest('[data-dup]'); if (dup) { const t = S.data.tx.find(x => x.row === +dup.dataset.dup); if (t) { fillFrom(t); navigate('add'); } return; }
   const dt = e.target.closest('[data-deltx]');
