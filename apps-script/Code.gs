@@ -53,6 +53,7 @@ const ACTIONS = {
   addTripEntry: addTripEntry,
   deleteTripEntry: deleteTripEntry,
   setRecurring: setRecurring,
+  convertSplitwise: convertSplitwise,
   addTransfer: addTransfer,
   deleteTransfer: deleteTransfer,
   getNetWorthDetail: getNetWorthDetail,
@@ -384,6 +385,47 @@ function addTripEntry(p) {
     }
     SpreadsheetApp.flush();
     return { entry: entries[0] || null, entries: entries, tx: txs[0] || null, txs: txs };
+  }));
+}
+
+/** Convert a Splitwise balance to another currency, like Splitwise's "convert currency": no money moves.
+ *  Two Settle lines on the "Splitwise" account (same ref): one clears `amount` of the old currency,
+ *  the other opens `received` in the new one, same direction (friends owe you / you owe).
+ *  p = { date, trip, from:'SAR', to:'MYR', amount, received, notes } */
+function convertSplitwise(p) {
+  const ss = SpreadsheetApp.getActive();
+  const tz = ss.getSpreadsheetTimeZone();
+  const L = readLists_(ss);
+  const sh = ensureTripLog_(ss);
+  upgradeTripLog_(sh);
+  const trip = String(p.trip || '').trim(), from = String(p.from || '').toUpperCase(), to = String(p.to || '').toUpperCase();
+  const amt = round2_(p.amount), rec = round2_(p.received);
+  if (L.tripNames.indexOf(trip) < 0) throw new Error('Pick a trip from the Travel tab.');
+  if (!/^[A-Z]{3}$/.test(from) || !/^[A-Z]{3}$/.test(to) || from === to) throw new Error('Pick two different currencies.');
+  if (!(amt > 0) || !(rec > 0)) throw new Error('Enter both amounts.');
+  checkDate_(p.date);
+  return withLock_(() => once_(p.cid, () => {
+    const log = readTripLog_(ss, tz), bal = splitBalance_(log.rows, trip, from);
+    if (!bal) throw new Error('Nothing open in ' + from + ' on Splitwise.');
+    if (amt > Math.abs(bal) + 0.001) throw new Error('Only ' + Math.abs(bal).toFixed(2) + ' ' + from + ' is open.');
+    const sign = bal > 0 ? 1 : -1, notes = String(p.notes || '').trim();
+    const ref = String(p.cid || Utilities.getUuid()).replace(/[^0-9a-z]/gi, '').slice(-8).toLowerCase();
+    const C = TL.COL, date = Utilities.parseDate(p.date, tz, 'yyyy-MM-dd'), rate = (rec / amt).toFixed(4);
+    const entries = [];
+    let row = log.last + 1;
+    const put = (cur, amount, item) => {
+      if (row > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 200);
+      const n = '1 ' + from + ' = ' + rate + ' ' + to + (notes ? ' · ' + notes : '');
+      sh.getRange(row, C.DATE).setValue(date);
+      sh.getRange(row, C.TRIP, 1, 7).setValues([[trip, 'Settle', item, '', cur, amount, '']]);
+      sh.getRange(row, C.ACCT, 1, 3).setValues([[TL.SPLITWISE, n, ref]]);
+      entries.push({ row: row, date: p.date, trip: trip, type: 'Settle', item: item, cat: '', cur: cur, amount: amount, eur: 0, account: TL.SPLITWISE, notes: n, ref: ref });
+      row++;
+    };
+    put(from, sign * amt, 'Converted to ' + to);          // clears it in the old currency
+    put(to, -sign * rec, 'Converted from ' + from);        // opens it in the new one
+    SpreadsheetApp.flush();
+    return { entries: entries };
   }));
 }
 
