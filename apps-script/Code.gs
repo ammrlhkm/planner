@@ -398,21 +398,28 @@ function convertSplitwise(p) {
   const L = readLists_(ss);
   const sh = ensureTripLog_(ss);
   upgradeTripLog_(sh);
-  const trip = String(p.trip || '').trim(), from = String(p.from || '').toUpperCase(), to = String(p.to || '').toUpperCase();
-  const amt = round2_(p.amount), rec = round2_(p.received);
+  // p.items = [{from, amount, received}, …] converts several currencies into `to` at once ("convert all")
+  const trip = String(p.trip || '').trim(), to = String(p.to || '').toUpperCase();
+  const items = (Array.isArray(p.items) ? p.items : [{ from: p.from, amount: p.amount, received: p.received }])
+    .map(x => ({ from: String(x.from || '').toUpperCase(), amt: round2_(x.amount), rec: round2_(x.received) }));
   if (L.tripNames.indexOf(trip) < 0) throw new Error('Pick a trip from the Travel tab.');
-  if (!/^[A-Z]{3}$/.test(from) || !/^[A-Z]{3}$/.test(to) || from === to) throw new Error('Pick two different currencies.');
-  if (!(amt > 0) || !(rec > 0)) throw new Error('Enter both amounts.');
+  if (!items.length) throw new Error('Nothing to convert.');
+  items.forEach(x => {
+    if (!/^[A-Z]{3}$/.test(x.from) || !/^[A-Z]{3}$/.test(to) || x.from === to) throw new Error('Pick two different currencies.');
+    if (!(x.amt > 0) || !(x.rec > 0)) throw new Error('Enter both amounts for ' + x.from + '.');
+  });
   checkDate_(p.date);
   return withLock_(() => once_(p.cid, () => {
-    const log = readTripLog_(ss, tz), bal = splitBalance_(log.rows, trip, from);
-    if (!bal) throw new Error('Nothing open in ' + from + ' on Splitwise.');
-    if (amt > Math.abs(bal) + 0.001) throw new Error('Only ' + Math.abs(bal).toFixed(2) + ' ' + from + ' is open.');
-    const sign = bal > 0 ? 1 : -1, notes = String(p.notes || '').trim();
+    const log = readTripLog_(ss, tz), notes = String(p.notes || '').trim();
+    items.forEach(x => {
+      x.bal = splitBalance_(log.rows, trip, x.from);
+      if (!x.bal) throw new Error('Nothing open in ' + x.from + ' on Splitwise.');
+      if (x.amt > Math.abs(x.bal) + 0.001) throw new Error('Only ' + Math.abs(x.bal).toFixed(2) + ' ' + x.from + ' is open.');
+    });
     const ref = String(p.cid || Utilities.getUuid()).replace(/[^0-9a-z]/gi, '').slice(-8).toLowerCase();
-    const C = TL.COL, date = Utilities.parseDate(p.date, tz, 'yyyy-MM-dd'), rate = (rec / amt).toFixed(4);
+    const C = TL.COL, date = Utilities.parseDate(p.date, tz, 'yyyy-MM-dd');
     const entries = [];
-    let row = log.last + 1;
+    let row = log.last + 1, from = '', rate = '';
     const put = (cur, amount, item) => {
       if (row > sh.getMaxRows()) sh.insertRowsAfter(sh.getMaxRows(), 200);
       const n = '1 ' + from + ' = ' + rate + ' ' + to + (notes ? ' · ' + notes : '');
@@ -422,8 +429,12 @@ function convertSplitwise(p) {
       entries.push({ row: row, date: p.date, trip: trip, type: 'Settle', item: item, cat: '', cur: cur, amount: amount, eur: 0, account: TL.SPLITWISE, notes: n, ref: ref });
       row++;
     };
-    put(from, sign * amt, 'Converted to ' + to);          // clears it in the old currency
-    put(to, -sign * rec, 'Converted from ' + from);        // opens it in the new one
+    items.forEach(x => {
+      const sign = x.bal > 0 ? 1 : -1;
+      from = x.from; rate = (x.rec / x.amt).toFixed(4);
+      put(x.from, sign * x.amt, 'Converted to ' + to);      // clears it in the old currency
+      put(to, -sign * x.rec, 'Converted from ' + x.from);   // opens it in the new one
+    });
     SpreadsheetApp.flush();
     return { entries: entries };
   }));

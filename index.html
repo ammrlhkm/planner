@@ -1297,6 +1297,7 @@ function renderTripDetail(t) {
 }
 
 function splitCard(ls) {
+  const openLs = ls.filter(l => l.bal);
   return `<div class="card"><div class="sec">Splitwise <span class="tiny">no money moves until you settle up</span></div>${ls.map(l => {
     const f = c => money(c / 100, l.cur), eq = l.eur == null ? ' · € value once settled' : l.cur === 'EUR' ? '' : ' ≈ ' + fmt(Math.abs(l.eur));
     const parts = [l.owe ? 'others paid for you ' + f(l.owe) : '', l.paidGroup ? 'bills you paid for the group ' + f(l.paidGroup) : '',
@@ -1307,7 +1308,8 @@ function splitCard(ls) {
       <div class="tiny muted" style="margin-top:2px">${parts}</div>
       ${l.bal ? `<div class="row" style="gap:8px;justify-content:flex-start;margin:10px 0 4px"><button class="btn small" data-sheet="settle" data-cur="${esc(l.cur)}">Settle up ${esc(l.cur)}</button>
         <button class="btn small" data-sheet="convert" data-cur="${esc(l.cur)}">Convert…</button></div>` : ''}`;
-  }).join('<div class="sep"></div>')}</div>`;
+  }).join('<div class="sep"></div>')}
+    ${openLs.length > 1 ? `<div class="sep"></div><button class="btn small" data-sheet="convertall" style="margin:8px 0 2px">Convert all to one currency…</button>` : ''}</div>`;
 }
 
 function walletCard(w) {
@@ -1570,6 +1572,7 @@ function openSheet(kind, extra) {
     Object.assign(sh, {cur: extra, dir: l.bal > 0 ? 'in' : 'out', amount: l.bal ? (Math.abs(l.bal) / 100).toFixed(2) : '', received: '',
       to: hasCash ? '@cash' : (src && src.account) || (transferAccounts().find(a => a.cur === extra && !/^Splitwise\b/.test(a.name)) || {}).name || S.data.lists.accounts[0]});
   }
+  if (kind === 'convertall') Object.assign(sh, {to: 'MYR', rec: {}});
   if (kind === 'convert') {
     const l = ledgers(t.name, ws).find(x => x.cur === extra) || {bal: 0};
     Object.assign(sh, {from: extra, to: extra === 'MYR' ? 'EUR' : 'MYR', amount: (Math.abs(l.bal) / 100).toFixed(2), received: '', recTouched: false});
@@ -1747,6 +1750,17 @@ function renderSheet() {
       ${sh.pay === 'EUR' && !other ? '<div class="lbl">Account</div>' + acctOpts() : ''}
       ${dateNotes}`;
   }
+  if (sh.kind === 'convertall') {
+    const sym = c => c === 'EUR' ? '€' : c === 'MYR' ? 'RM' : c;
+    const curs = [...new Set(['MYR', 'EUR', ...ws.map(w => w.cur), ...ls.map(x => x.cur), sh.to])];
+    const rows = convAllRows();
+    h += `<h2>Convert all</h2><div class="muted small">${esc(t.name)} · like Splitwise’s “convert all to one currency” – no money moves</div>
+      <div class="lbl" style="margin-top:14px">Into</div><div class="opts c4">${curs.map(c => `<button class="opt ${sh.to === c ? 'on' : ''}" data-k="to" data-v="${c}">${sym(c)}</button>`).join('')}</div>
+      <div class="lbl">Becomes (${esc(sym(sh.to))}) <span class="muted small" style="font-weight:400">– as Splitwise shows it</span></div>
+      ${rows.map(x => `<div class="row" style="gap:10px;margin-bottom:8px"><span style="flex:1">${x.bal > 0 ? '' : '<span class="muted small">you owe</span> '}${money(x.a, x.cur)} →</span>
+        <input data-ca="${esc(x.cur)}" inputmode="decimal" value="${x.r ? x.r.toFixed(2) : ''}" placeholder="0.00" style="width:140px;flex:none" autocomplete="off"></div>`).join('') || '<div class="muted small">Nothing else is open.</div>'}
+      <div class="hint" id="shHint">${convAllHint()}</div>${dateNotes}`;
+  }
   if (sh.kind === 'convert') {
     const l = ls.find(x => x.cur === sh.from) || {bal: 0}, sym = c => c === 'EUR' ? '€' : c === 'MYR' ? 'RM' : c;
     const curs = [...new Set(['MYR', 'EUR', ...ws.map(w => w.cur), ...ls.map(x => x.cur), sh.to])].filter(c => c !== sh.from);
@@ -1815,12 +1829,27 @@ function renderSheet() {
 }
 
 /** Suggested amount in the new currency, through € (trip wallet rates, Net Worth rate for RM). */
-function convertSuggest() {
-  const sh = S.sh, ws = wallets(S.trip), a = parseAmt(sh.amount); if (!(a > 0)) return 0;
-  const e = eurOf(ws, sh.from, cents(a)); if (e == null) return 0;
-  if (sh.to === 'EUR') return r2(e);
-  if (sh.to === 'MYR' && nwRate()) return r2(e * nwRate());
-  const w = ws.find(x => x.cur === sh.to); return w && w.rate ? r2(e * w.rate) : 0;
+function convertSuggest() { return suggestConv(S.sh.from, parseAmt(S.sh.amount), S.sh.to); }
+function suggestConv(from, a, to) {
+  const ws = wallets(S.trip); if (!(a > 0)) return 0;
+  const e = eurOf(ws, from, cents(a)); if (e == null) return 0;
+  if (to === 'EUR') return r2(e);
+  if (to === 'MYR' && nwRate()) return r2(e * nwRate());
+  const w = ws.find(x => x.cur === to); return w && w.rate ? r2(e * w.rate) : 0;
+}
+/** "Convert all": every open currency except the target, each with what it becomes (typed or suggested). */
+function convAllRows() {
+  const sh = S.sh;
+  return ledgers(S.trip, wallets(S.trip)).filter(l => l.bal && l.cur !== sh.to).map(l => {
+    const a = Math.abs(l.bal) / 100, typed = sh.rec[l.cur];
+    return {cur: l.cur, bal: l.bal, a, r: typed != null && typed !== '' ? r2(parseAmt(typed)) || 0 : suggestConv(l.cur, a, sh.to), typed: typed != null};
+  });
+}
+function convAllHint() {
+  const sh = S.sh, rows = convAllRows(), keep = ledgers(S.trip, wallets(S.trip)).find(l => l.cur === sh.to);
+  if (rows.some(x => !(x.r > 0))) return `Enter what each one becomes in ${esc(sh.to)}.`;
+  const tot = r2((keep ? keep.bal / 100 : 0) + rows.reduce((t, x) => t + Math.sign(x.bal) * x.r, 0));
+  return `After: ${tot > 0 ? 'friends owe you' : tot < 0 ? 'you owe' : 'all settled'} <b>${tot ? money(Math.abs(tot), sh.to) : ''}</b> – one balance to settle in ${esc(sh.to)}`;
 }
 const convertReceived = () => S.sh.recTouched ? r2(parseAmt(S.sh.received)) || 0 : convertSuggest();
 function convertHint() {
@@ -1924,6 +1953,23 @@ function localTrip(p) {
   return {entries: E, txs: T};
 }
 
+async function saveConvertAll() {
+  const sh = S.sh, t = tripByName(S.trip), rows = convAllRows();
+  if (!rows.length) { closeSheet(); return; }
+  if (rows.some(x => !(x.r > 0))) return toast(`Enter what each one becomes in ${esc(sh.to)}.`, [], {err: true});
+  const p = {cid: uid(), date: sh.date, trip: t.name, to: sh.to, notes: sh.notes.trim(), items: rows.map(x => ({from: x.cur, amount: r2(x.a), received: x.r}))};
+  const e = (cur, amount, item, note) => ({row: null, date: p.date, trip: t.name, type: 'Settle', item, cat: '', cur, amount, eur: 0, account: 'Splitwise', notes: note, ref: ''});
+  const local = {entries: rows.flatMap(x => { const sg = Math.sign(x.bal), n = `1 ${x.cur} = ${(x.r / x.a).toFixed(4)} ${sh.to}`;
+    return [e(x.cur, sg * r2(x.a), 'Converted to ' + sh.to, n), e(sh.to, -sg * x.r, 'Converted from ' + x.cur, n)]; })};
+  const btn = $('shSave'); btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const out = await send('convertSplitwise', p, local);
+    closeSheet();
+    if (!out.queued) out.res.entries.forEach(x => S.data.tripLog.push(x));
+    renderAll(); toast(`Converted ${rows.length} currencies → ${esc(sh.to)} ✓`); softRefresh();
+  } catch (err) { fail(err); btn.disabled = false; btn.textContent = 'Save'; }
+}
+
 async function saveConvert() {
   const sh = S.sh, t = tripByName(S.trip), l = ledgers(t.name, wallets(t.name)).find(x => x.cur === sh.from) || {bal: 0};
   const a = r2(parseAmt(sh.amount)), r = convertReceived();
@@ -1945,6 +1991,7 @@ async function saveSheet() {
   if (S.sh.kind === 'transfer') return saveTransfer();
   if (S.sh.kind === 'refund') return saveRefund();
   if (S.sh.kind === 'convert') return saveConvert();
+  if (S.sh.kind === 'convertall') return saveConvertAll();
   if (S.sh.kind === 'recurring') return saveRec();
   const sh = S.sh, t = tripByName(S.trip), old = sh.edit;
   const ws = old ? withoutEntry(old, () => wallets(t.name)) : wallets(t.name), w = ws.find(x => x.cur === (sh.pay || sh.cur));
@@ -2035,6 +2082,7 @@ $('sheetPanel').addEventListener('click', e => {
     if (k === 'rcur') { S.sh.cur = v; const w = wallets(S.trip).find(x => x.cur === v); S.sh.amount = (w.balance / 100).toFixed(2); }
     else S.sh[k] = v;
     if (S.sh.kind === 'convert' && k === 'to') { S.sh.recTouched = false; S.sh.received = ''; }
+    if (S.sh.kind === 'convertall' && k === 'to') S.sh.rec = {};
     if (S.sh.kind === 'refund' && k === 'cur') { S.sh.eurTouched = false; S.sh.eur = ''; S.sh.to = refundDests()[0].id; }
     return renderSheet();
   }
@@ -2051,6 +2099,7 @@ $('sheetPanel').addEventListener('change', e => {
   if (chk) S.sh[chk] = e.target.checked;
 });
 $('sheetPanel').addEventListener('input', e => {
+  if (S.sh && S.sh.kind === 'convertall' && e.target.dataset.ca) { S.sh.rec[e.target.dataset.ca] = e.target.value; if ($('shHint')) $('shHint').innerHTML = convAllHint(); return; }
   if (S.sh && S.sh.kind === 'recurring' && e.target.dataset.rp != null) { S.sh.parts[+e.target.dataset.rp] = e.target.value; if ($('shHint')) $('shHint').innerHTML = recHint(); return; }
   const k = e.target.dataset.in; if (!k) return;
   const sh = S.sh;
@@ -2062,6 +2111,7 @@ $('sheetPanel').addEventListener('input', e => {
     if ($('shHint')) $('shHint').innerHTML = refundHint(); return;
   }
   if (sh.kind === 'recurring') return;
+  if (sh.kind === 'convertall') return;
   if (sh.kind === 'convert') {
     if (k === 'received') sh.recTouched = true;
     if (k === 'amount' && !sh.recTouched) { const ri = document.querySelector('#sheetPanel [data-in=received]'), v = convertSuggest(); if (ri) ri.value = v ? v.toFixed(2) : ''; }
